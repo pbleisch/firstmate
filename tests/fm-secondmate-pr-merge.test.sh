@@ -73,6 +73,12 @@ case "$endpoint" in
       *) printf '{"state":"","total_count":0,"statuses":[]}\n' ;;
     esac
     ;;
+  */actions/runs/*/jobs) cat "$log_dir/jobs.json" ;;
+  */actions/runs\?*)
+    jq -c --arg q "$endpoint" '{workflow_runs: [.[] | . as $r | select(
+      ($q | contains("event=" + $r.event)) and (($q | contains("head_sha=") | not) or ($q | contains("head_sha=" + $r.head_sha)))
+      and (($q | contains("status=failure") | not) or $r.conclusion == "failure"))]}' "$log_dir/runs.json"
+    ;;
   "/repos/{owner}/{repo}") printf '{"default_merge_style":"merge"}\n' ;;
   */merge)
     if [ "$head_commit_id" = "$(cat "$log_dir/tea-expected-head")" ]; then
@@ -104,7 +110,7 @@ SH
 }
 
 write_pr_json() {  # <file> <head> [state] [mergeable] [merged] [draft] [title]
-  printf '{"state":"%s","mergeable":%s,"merged":%s,"draft":%s,"title":"%s","head":{"sha":"%s"},"base":{"ref":"main"}}\n' \
+  printf '{"state":"%s","mergeable":%s,"merged":%s,"draft":%s,"title":"%s","user":{"login":"agent-dev"},"head":{"sha":"%s","ref":"fm/child-x"},"base":{"ref":"main"}}\n' \
     "${3:-open}" "${4:-true}" "${5:-false}" "${6:-false}" "${7:-child PR}" "$2" > "$1"
 }
 
@@ -956,7 +962,111 @@ test_held_pull_request_waits_for_the_hold_to_lift() {
   pass "a draft or work-in-progress pull request is not armed under a grant until its hold is lifted"
 }
 
+# A landing gate for the fixture repository: one CI job, a measurement for hot/,
+# and the captain's word for ci/. Every commit's CI run passes.
+add_gate() {  # <case-dir>
+  local case_dir=$1 new="$1/new-gate" sha
+  mkdir -p "$new/evidence" "$case_dir/home/data/charters"
+  printf 'repository = "%s"\n[work]\ncode = ["build", "main", "guard"]\n' "$FJ_REPO_URL" > "$new/rules.toml"
+  printf '[[when]]\npaths = ["hot/*"]\nneeds = ["speed"]\n[[when]]\npaths = ["ci/*"]\nneeds = ["ci-rules"]\n' >> "$new/rules.toml"
+  printf 'producer = "ci"\nsource = "job"\njob = "build"\n' > "$new/evidence/build.toml"
+  printf 'producer = "firstmate"\nsource = "main"\n' > "$new/evidence/main.toml"
+  printf 'producer = "firstmate"\nsource = "merge-guard"\n' > "$new/evidence/guard.toml"
+  printf 'producer = "measurement"\nsource = "recorded"\n' > "$new/evidence/speed.toml"
+  printf 'producer = "person"\nsource = "recorded"\n[ask]\nquestion = "Change the checks?"\nchanges = "It edits the checks"\n' \
+    > "$new/evidence/ci-rules.toml"
+  FM_HOME="$case_dir/home" "$ROOT/bin/fm-landing-gate.py" adopt fixture "$new" --words "turn it on" > /dev/null \
+    || fail "gate: the first adoption failed"
+  for sha in "$(git -C "$case_dir/src" rev-parse main)" "$(cat "$case_dir/head")"; do
+    printf '{"id":%s,"event":"%s","head_sha":"%s","status":"completed","conclusion":"success","path":"ci.yml@x","html_url":"https://ci/%s"}\n' \
+      "$((${#sha} + RANDOM))" "$([ "$sha" = "$(cat "$case_dir/head")" ] && printf pull_request || printf push)" "$sha" "$sha"
+  done | jq -s . > "$case_dir/runs.json"
+  printf '{"jobs":[{"name":"build","conclusion":"success","html_url":"https://ci/job"}]}\n' > "$case_dir/jobs.json"
+}
+
+test_landing_gate_lands_only_with_its_evidence() {
+  local case_dir out head
+  case_dir=$(make_case gate-evidence)
+  head=$(move_head "$case_dir" first hot/path.txt)
+  printf '%s\n' "$head" > "$case_dir/head"
+  add_gate "$case_dir"
+  arm "$case_dir" || fail "gate-evidence: arm failed: $(cat "$case_dir/arm.err")"
+  out=$(run_check "$case_dir" 2>/dev/null)
+  [ -z "$out" ] || fail "gate-evidence: the first wait should be silent, got: $out"
+  out=$(run_check "$case_dir" 2>/dev/null)
+  assert_contains "$out" "stays armed but was still missing evidence on 2 sweeps in a row: speed: no result on this content" \
+    "gate-evidence: the missing measurement was not reported once"
+  merge_attempted "$case_dir" && fail "gate-evidence: merged without the required measurement"
+
+  # The author's own measurement does not count; somebody else's does.
+  FM_HOME="$case_dir/home" "$ROOT/bin/fm-landing-gate.py" record fixture speed --head "$head" --result pass \
+    --by child-x --proof report.md > /dev/null || fail "gate-evidence: record failed"
+  run_check "$case_dir" > /dev/null 2>&1
+  merge_attempted "$case_dir" && fail "gate-evidence: merged on the author's own measurement"
+  FM_HOME="$case_dir/home" "$ROOT/bin/fm-landing-gate.py" record fixture speed --head "$head" --result pass \
+    --by speed-check --proof report.md > /dev/null || fail "gate-evidence: record failed"
+  out=$(run_check "$case_dir" 2>/dev/null)
+  assert_contains "$out" "merged at head $head" "gate-evidence: complete evidence did not land: $out"
+  assert_grep '"answer":"LAND"' "$case_dir/home/data/charters/fixture.gate/decisions.jsonl" \
+    "gate-evidence: the landing was not recorded"
+  pass "a gated pull request waits for evidence somebody else produced, then merges"
+}
+
+test_landing_gate_sends_back_a_change_tested_without_current_main() {
+  local case_dir out
+  case_dir=$(make_case gate-behind)
+  add_gate "$case_dir"
+  arm "$case_dir" || fail "gate-behind: arm failed: $(cat "$case_dir/arm.err")"
+  git -C "$case_dir/src" -c user.name=t -c user.email=t@example.invalid commit -q --allow-empty -m "main moved"
+  git -C "$case_dir/src" push -q origin main
+  out=$(run_check "$case_dir" 2>/dev/null)
+  assert_contains "$out" "goes back for rework and is disarmed: content: the tested content is not what would land" \
+    "gate-behind: the stale change was not sent back"
+  merge_attempted "$case_dir" && fail "gate-behind: merged content nothing tested"
+  assert_grep "outcome=gate-rework" "$(closed_meta "$case_dir")" "gate-behind: the record does not say why it closed"
+  pass "a change whose tested content is not what would land goes back for rework"
+}
+
+test_landing_gate_asks_the_captain_and_takes_the_answer() {
+  local case_dir out head question
+  case_dir=$(make_case gate-ask)
+  head=$(move_head "$case_dir" first ci/rules.yml)
+  printf '%s\n' "$head" > "$case_dir/head"
+  add_gate "$case_dir"
+  write_grants "$case_dir" "$MATE $FJ_REPO_URL $GRANT_WORDS"
+  run_auto "$case_dir"
+  out=$(run_check "$case_dir" 2>/dev/null)
+  assert_contains "$out" "needs the captain and is disarmed" "gate-ask: the standing grant answered a question that is the captain's"
+  merge_attempted "$case_dir" && fail "gate-ask: merged without the captain's answer"
+  question=$(printf '%s\n' "$out" | sed -n 's/.*put the five lines in \(.*\) to the captain.*/\1/p')
+  assert_equals 5 "$(wc -l < "$question" | tr -d ' ')" "gate-ask: the question is not five lines"
+  assert_grep "Change the checks?" "$question" "gate-ask: the question does not ask"
+  assert_grep "$FJ_URL" "$question" "gate-ask: the question has no link"
+  arm "$case_dir" || fail "gate-ask: arming on the captain's word failed: $(cat "$case_dir/arm.err")"
+  out=$(run_check "$case_dir" 2>/dev/null)
+  assert_contains "$out" "merged at head $head" "gate-ask: the captain's word did not settle the question: $out"
+  pass "a question only the captain can settle is put in five lines, and the captain's word lands it"
+}
+
+test_landing_gate_refuses_rules_that_were_not_adopted() {
+  local case_dir
+  case_dir=$(make_case gate-edited)
+  add_gate "$case_dir"
+  arm "$case_dir" || fail "gate-edited: arm failed: $(cat "$case_dir/arm.err")"
+  sed 's/"build", //' "$case_dir/new-gate/rules.toml" > "$case_dir/home/data/charters/fixture.gate/rules.toml"
+  run_check "$case_dir" > /dev/null 2>&1
+  merge_attempted "$case_dir" && fail "gate-edited: merged under hand-edited rules"
+  printf 'not toml [' > "$case_dir/home/data/charters/fixture.gate/rules.toml"
+  run_check "$case_dir" > /dev/null 2>&1
+  merge_attempted "$case_dir" && fail "gate-edited: merged under unreadable rules"
+  pass "a gate whose rules were edited by hand or cannot be read merges nothing"
+}
+
 fm_test_run \
+  test_landing_gate_lands_only_with_its_evidence \
+  test_landing_gate_sends_back_a_change_tested_without_current_main \
+  test_landing_gate_asks_the_captain_and_takes_the_answer \
+  test_landing_gate_refuses_rules_that_were_not_adopted \
   test_grant_arms_automatically_and_merges_when_green \
   test_sweep_scans_only_new_status_lines \
   test_truncated_or_replaced_status_is_scanned_again \

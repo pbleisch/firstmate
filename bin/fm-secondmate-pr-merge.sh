@@ -123,6 +123,11 @@
 #     head: that leaves the record armed for the next sweep (merge exits 1
 #     saying so), and poll reports it once per episode the same way
 #     (<record-id>.guard-wait).
+# A repository with a landing gate (bin/fm-landing-gate.py) merges only when the
+# gate says LAND. Evidence still to come leaves the record armed, reported once
+# per episode the same way (<record-id>.gate-wait); a change to rework, or one
+# only the captain can decide, closes the record and the report says which. An
+# --instruction is the captain's answer at that head; a standing grant is not.
 # A closed record never merges again; arming the same pull request again needs a
 # fresh captain instruction, or under a grant a new done line from the mate.
 # disarm closes an armed record without merging.
@@ -145,9 +150,10 @@
 #   <record-id>.git/    the private bare repository the content guard fetches into
 #   <record-id>.*       the binding, guard, and authority records
 #                       bin/fm-pr-check.sh and bin/fm-pr-merge.sh write there
-#   <record-id>.read-wait, <record-id>.guard-wait
-#                       poll's count of consecutive unreadable reads and
-#                       guard fetch failures, and whether each was reported
+#   <record-id>.read-wait, <record-id>.guard-wait, <record-id>.gate-wait
+#                       poll's count of consecutive unreadable reads, guard
+#                       fetch failures and missing evidence, and whether each
+#                       was reported
 #   closed/<record-id>-<epoch>/  a closed record, its meta carrying outcome=
 #   auto/<record-id>.seen        the done line the auto sweep last acted on
 #   auto/<record-id>.retry       that line's consecutive retryable failures
@@ -628,7 +634,7 @@ episode_failure() {  # <file> <key>
 
 # An armed record that cannot progress for a reason a later sweep may clear:
 # it stays armed, and poll prints one line per episode naming the reason.
-forge_wait() {  # <record-id> <read|guard> <mate> <url> <what happened> <reason>
+forge_wait() {  # <record-id> <read|guard|gate> <mate> <url> <what happened> <reason>
   if episode_failure "$RECORDS/$1.$2-wait" "$2"; then
     printf 'second mate %s PR %s stays armed but %s on %s sweeps in a row: %s; it is tried again on every sweep and nothing was merged\n' \
       "$3" "$4" "$5" "$EPISODE_FAILURES" "$(one_line "$6")"
@@ -659,6 +665,24 @@ $1
 EOF
   [ "$guard" = true ] && [ -n "$reasons" ] || return 1
   GUARD_WAIT_REASON=$reasons
+}
+
+# Outcome of the project's landing gate in bin/fm-pr-merge.sh's <output>, whose
+# "gate" lines bin/fm-landing-gate.py owns: GATE_ANSWER is empty when no gate
+# answered, GATE_WHY its reasons, GATE_NOTES what a landing is worth noting, and
+# GATE_QUESTION a closing clause naming the question file for the captain.
+GATE_ANSWER=
+GATE_WHY=
+GATE_NOTES=
+GATE_QUESTION=
+gate_outcome() {  # <output>
+  local file
+  GATE_ANSWER=$(printf '%s\n' "$1" | sed -n 's/^gate: //p' | tail -1)
+  GATE_WHY=$(printf '%s\n' "$1" | sed -n 's/^gate-why: //p' | head -6 | awk '{ printf "%s%s", (NR > 1 ? "; " : ""), $0 }')
+  GATE_NOTES=$(printf '%s\n' "$1" | sed -n 's/^gate-note: //p' | awk '{ printf "; %s", $0 }')
+  file=$(printf '%s\n' "$1" | sed -n 's/^gate-question: //p' | tail -1)
+  GATE_QUESTION=
+  [ -z "$file" ] || GATE_QUESTION="; put the five lines in $file to the captain as they are"
 }
 
 # One attempt for an armed record. <mode> is merge or poll; see the header for
@@ -743,13 +767,15 @@ attempt() {  # <mode> <record-id>
       return 3
       ;;
     *)
+      # A failed check goes back to the mate until its attempts are used up.
+      gate_outcome "$(FM_HOME="$FM_HOME" "$SCRIPT_DIR/fm-landing-gate.py" attempts "$url" --login "$login" 2>/dev/null || true)"
       close_record "$rid" checks-red "combined status $FM_PR_FORGEJO_CI_STATE at $FM_PR_RECORD_HEAD"
       if [ -n "$grant_repo" ]; then
-        printf 'second mate %s PR %s: merge refused and disarmed, its checks are "%s" at head %s; nothing was merged; %s\n' \
-          "$mate" "$url" "$FM_PR_FORGEJO_CI_STATE" "$FM_PR_RECORD_HEAD" "$again"
+        printf 'second mate %s PR %s: merge refused and disarmed, its checks are "%s" at head %s; nothing was merged; %s%s\n' \
+          "$mate" "$url" "$FM_PR_FORGEJO_CI_STATE" "$FM_PR_RECORD_HEAD" "$again" "$GATE_QUESTION"
       else
-        printf 'second mate %s PR %s: merge refused and disarmed, its checks are "%s" at head %s; nothing was merged\n' \
-          "$mate" "$url" "$FM_PR_FORGEJO_CI_STATE" "$FM_PR_RECORD_HEAD"
+        printf 'second mate %s PR %s: merge refused and disarmed, its checks are "%s" at head %s; nothing was merged%s\n' \
+          "$mate" "$url" "$FM_PR_FORGEJO_CI_STATE" "$FM_PR_RECORD_HEAD" "$GATE_QUESTION"
       fi
       return 0
       ;;
@@ -759,14 +785,15 @@ attempt() {  # <mode> <record-id>
   output=$(FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" \
     "$SCRIPT_DIR/fm-pr-merge.sh" "$rid" "$url" --secondmate-pr 2>&1) || rc=$?
   [ "$mode" = poll ] || printf '%s\n' "$output" >&2
+  gate_outcome "$output"
   if [ "$rc" -eq 0 ]; then
     close_record "$rid" merged "merged at head $FM_PR_RECORD_HEAD"
     if [ -n "$grant_repo" ]; then
-      printf 'second mate %s PR %s merged automatically at head %s under the captain'"'"'s standing grant for %s; the mate'"'"'s own home cleans up its task\n' \
-        "$mate" "$url" "$FM_PR_RECORD_HEAD" "$grant_repo"
+      printf 'second mate %s PR %s merged automatically at head %s under the captain'"'"'s standing grant for %s; the mate'"'"'s own home cleans up its task%s\n' \
+        "$mate" "$url" "$FM_PR_RECORD_HEAD" "$grant_repo" "$GATE_NOTES"
     else
-      printf 'second mate %s PR %s merged at head %s on the recorded captain instruction; the mate'"'"'s own home cleans up its task\n' \
-        "$mate" "$url" "$FM_PR_RECORD_HEAD"
+      printf 'second mate %s PR %s merged at head %s on the recorded captain instruction; the mate'"'"'s own home cleans up its task%s\n' \
+        "$mate" "$url" "$FM_PR_RECORD_HEAD" "$GATE_NOTES"
     fi
     return 0
   fi
@@ -782,6 +809,29 @@ attempt() {  # <mode> <record-id>
     return 1
   fi
   rm -f -- "$RECORDS/$rid.guard-wait"
+  case "$GATE_ANSWER" in
+    WAIT)
+      if [ "$mode" = poll ]; then
+        forge_wait "$rid" gate "$mate" "$url" "was still missing evidence" "$GATE_WHY$GATE_QUESTION"
+        return 0
+      fi
+      printf 'not merged: evidence is still missing (%s); %s stays armed and is tried again on the next sweep%s\n' \
+        "$GATE_WHY" "$rid" "$GATE_QUESTION" >&2
+      return 3
+      ;;
+    REWORK)
+      close_record "$rid" gate-rework "$GATE_WHY"
+      printf 'second mate %s PR %s goes back for rework and is disarmed: %s; send the mate these reasons; nothing was merged; %s%s\n' \
+        "$mate" "$url" "$(one_line "$GATE_WHY")" "$again" "$GATE_QUESTION"
+      return 0
+      ;;
+    ASK)
+      close_record "$rid" gate-ask "$GATE_WHY"
+      printf 'second mate %s PR %s needs the captain and is disarmed: %s%s; on a yes, arm it again with the captain'"'"'s words\n' \
+        "$mate" "$url" "$(one_line "$GATE_WHY")" "$GATE_QUESTION"
+      return 0
+      ;;
+  esac
   first=$(printf '%s\n' "$output" | grep -E '^(error|actionable):|^  - ' | head -4 | tr '\n' ' ')
   close_record "$rid" merge-refused "${first:-bin/fm-pr-merge.sh exited $rc}"
   if [ -n "$grant_repo" ]; then

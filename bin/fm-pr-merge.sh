@@ -195,6 +195,11 @@
 # while the away-posture record exists like --allow-red, and is passed only when
 # the captain names the guard. It never waives the head binding.
 #
+# A Forgejo merge then passes the project's landing gate, when it has one:
+# bin/fm-landing-gate.py owns what evidence the change needs and the answer.
+# Its "gate:" lines are printed, and only LAND merges. It adds conditions and
+# sets none of the checks above aside.
+#
 # Extra args must not include --repo or -R in any form, including a bundled
 # short-option cluster such as -yR, because the repository comes only from the
 # URL, nor --sha or --match-head-commit because the head comes only from the
@@ -1652,6 +1657,29 @@ HITS
   return 1
 }
 
+# The landing gate (bin/fm-landing-gate.py) on the verified head, after every
+# check above. A repository without a gate directory is untouched; one that has
+# it merges only on LAND, and a gate that cannot run refuses. A second mate PR
+# armed on the captain's per-PR word carries those words as the answer to
+# whatever only the captain may decide. Forgejo binds a merge to the head but not
+# to the base, so a landing in the seconds after this check is an accepted gap.
+run_landing_gate() {
+  local gates wt said='' output rc=0
+  gates=$(find "${FM_DATA_OVERRIDE:-$FM_HOME/data}/charters" -maxdepth 1 -name '*.gate' 2>/dev/null | head -1)
+  [ -n "$gates" ] || return 0
+  wt=$(merge_record_value worktree)
+  if [ "$SECONDMATE_PR" = true ] && [ "$(merge_record_value authority)" = instruction ]; then
+    said=$(merge_record_value instruction)
+  fi
+  output=$(FM_HOME="$FM_HOME" "$SCRIPT_DIR/fm-landing-gate.py" pr "$URL" --login "$FORGEJO_LOGIN" \
+    --head "$FM_PR_MERGE_HEAD" --base "$FM_MERGE_GUARD_BASE_SHA" --repo "$wt" \
+    --guard "$RECORD_STATE/$ID.merge-guard" --person-said="$said" 2>&1) || rc=$?
+  [ -z "$output" ] || printf '%s\n' "$output" >&2
+  [ "$rc" -ne 0 ] || return 0
+  printf 'error: refusing to merge %s: the landing gate did not say LAND\n' "$URL" >&2
+  return 1
+}
+
 require_recorded_pr_identity() {
   local existing
   existing=$(grep '^pr=' "$META" | tail -1 | cut -d= -f2- || true)
@@ -1962,6 +1990,7 @@ case "$PROVIDER" in
     # Forgejo serves a pull request's head at refs/pull/<n>/head, the same ref
     # bin/fm-review-diff.sh and bin/fm-teardown.sh fetch.
     run_content_guard "$FORGEJO_BASE" "refs/pull/$PR_NUMBER/head" || exit 1
+    run_landing_gate || exit 1
     # The away record is locked first, so this last presence and authority
     # read and the forge command below share one live-owner critical section.
     hold_away_record_for_merge || exit 1
