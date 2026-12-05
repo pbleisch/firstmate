@@ -1837,7 +1837,7 @@ test_claude_forwards_firstmate_config_dir_when_set() {
   status=$?
   expect_code 0 "$status" "claude spawn with CLAUDE_CONFIG_DIR set should succeed"
   launch=$(cat "$LAUNCH_LOG")
-  assert_contains "$launch" "CLAUDE_CONFIG_DIR='$CASE_DIR/claude-work' env -u CURSOR_AGENT -u CURSOR_INVOKED_AS -u GEMINI_CLI CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false CLAUDE_CODE_SEND_FEEDBACK=0 claude --dangerously-skip-permissions $(claude_worker_add_dirs "$HOME_DIR" "$id")--settings '{\"feedbackDrafts\":\"off\",\"attribution\":{\"commit\":\"\",\"pr\":\"\",\"sessionUrl\":false}}'" \
+  assert_contains "$launch" "CLAUDE_CONFIG_DIR='$CASE_DIR/claude-work' env -u CURSOR_AGENT -u CURSOR_INVOKED_AS -u GEMINI_CLI CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false CLAUDE_CODE_SEND_FEEDBACK=0 claude --dangerously-skip-permissions $(claude_worker_add_dirs "$HOME_DIR" "$id")--settings '{\"feedbackDrafts\":\"off\",\"autoCompactWindow\":200000,\"attribution\":{\"commit\":\"\",\"pr\":\"\",\"sessionUrl\":false}}'" \
     "claude launch did not forward firstmate's CLAUDE_CONFIG_DIR to the crewmate pane"
   pass "claude forwards firstmate's CLAUDE_CONFIG_DIR so the crewmate uses the same credential store"
 }
@@ -2059,6 +2059,86 @@ test_keep_ai_trailers_reaches_secondmate_crew_launches() {
   [ ! -e "$HOME_DIR/state/$crew_id.git-hooks" ] \
     || fail "secondmate crew launch installed AI trailer strip hooks"
   pass "keep-ai-trailers is inherited so a secondmate's crew launch keeps AI trailers"
+}
+
+# config/claude-compact-window sets the autoCompactWindow a Claude ship or
+# scout launch carries in its inline --settings JSON; absent means 200000.
+assert_compact_window() {  # <launch-command> <expected-json-value> <what>
+  local launch=$1 want=$2 what=$3 settings
+  settings=$(claude_settings_json_arg "$launch")
+  printf '%s' "$settings" | jq -e --argjson want "$want" '.autoCompactWindow == $want and .feedbackDrafts == "off"' >/dev/null \
+    || fail "$what launch settings JSON does not carry autoCompactWindow=$want: $settings"
+}
+
+test_claude_worker_compact_window_defaults_and_overrides() {
+  local rec id out status launch
+  id=profile-claude-compact-default-z28
+  rec=$(make_spawn_case profile-claude-compact-default claude "$id")
+  read_case_record "$rec"
+  out=$(run_ship_spawn "$HOME_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$LAUNCH_LOG" "$id" "$PROJ_DIR")
+  status=$?
+  expect_code 0 "$status" "claude crewmate spawn should succeed"$'\n'"$out"
+  launch=$(cat "$LAUNCH_LOG")
+  assert_compact_window "$launch" 200000 "default claude crewmate"
+  assert_attribution_policy "$launch" "default claude crewmate"
+
+  id=profile-claude-compact-override-z29
+  rec=$(make_spawn_case profile-claude-compact-override claude "$id")
+  read_case_record "$rec"
+  printf ' 350000\n' > "$HOME_DIR/config/claude-compact-window"
+  : > "$HOME_DIR/config/keep-ai-trailers"
+  out=$(run_spawn "$HOME_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$LAUNCH_LOG" "$id" "$PROJ_DIR" --scout)
+  status=$?
+  expect_code 0 "$status" "claude scout spawn with config/claude-compact-window should succeed"$'\n'"$out"
+  launch=$(cat "$LAUNCH_LOG")
+  assert_compact_window "$launch" 350000 "overridden claude scout"
+  assert_attribution_policy_absent "$launch" "overridden claude scout"
+  pass "a claude worker launch carries autoCompactWindow 200000 by default and the config/claude-compact-window override"
+}
+
+test_claude_compact_window_invalid_refuses_before_endpoint_or_metadata() {
+  local rec id out status value
+  for value in 99999 200k 0200000 ''; do
+    id=profile-claude-compact-bad-z30
+    rec=$(make_spawn_case "profile-claude-compact-bad-${value:-empty}" claude "$id")
+    read_case_record "$rec"
+    printf '%s\n' "$value" > "$HOME_DIR/config/claude-compact-window"
+    out=$(run_ship_spawn "$HOME_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$LAUNCH_LOG" "$id" "$PROJ_DIR")
+    status=$?
+    expect_code 1 "$status" "config/claude-compact-window '$value' must refuse the claude spawn"
+    assert_contains "$out" "config/claude-compact-window holds '$value'" "refusal must name the file and the offending value"
+    [ ! -s "$LAUNCH_LOG" ] || fail "an invalid compact window must launch nothing (got: $(cat "$LAUNCH_LOG"))"
+    assert_absent "$HOME_DIR/state/$id.meta" "refusal must happen before meta is written"
+  done
+  pass "an invalid config/claude-compact-window refuses a claude worker before any endpoint or metadata"
+}
+
+test_compact_window_leaves_other_harnesses_and_secondmates_unchanged() {
+  local rec id sm out status launch settings
+  id=profile-codex-compact-z31
+  rec=$(make_spawn_case profile-codex-compact codex "$id")
+  read_case_record "$rec"
+  printf 'not-a-number\n' > "$HOME_DIR/config/claude-compact-window"
+  out=$(run_ship_spawn "$HOME_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$LAUNCH_LOG" "$id" "$PROJ_DIR" --harness codex)
+  status=$?
+  expect_code 0 "$status" "codex spawn must ignore config/claude-compact-window"$'\n'"$out"
+  launch=$(cat "$LAUNCH_LOG")
+  assert_not_contains "$launch" "autoCompactWindow" "the claude compact window must not leak into a codex launch"
+
+  id=profile-secondmate-compact-z32
+  rec=$(make_spawn_case profile-secondmate-compact claude "$id")
+  read_case_record "$rec"
+  printf 'not-a-number\n' > "$HOME_DIR/config/claude-compact-window"
+  sm="$CASE_DIR/secondmate-home"
+  make_seeded_secondmate_home "$sm" "$id"
+  out=$(run_spawn "$HOME_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$LAUNCH_LOG" "$id" "$sm" --secondmate)
+  status=$?
+  expect_code 0 "$status" "claude secondmate spawn must ignore config/claude-compact-window"$'\n'"$out"
+  launch=$(cat "$LAUNCH_LOG")
+  settings=$(claude_settings_json_arg "$launch")
+  printf '%s' "$settings" | jq -e 'has("autoCompactWindow") | not' >/dev/null \
+    || fail "a claude secondmate's settings must not carry autoCompactWindow: $settings"
+  pass "config/claude-compact-window changes claude ship and scout launches only"
 }
 
 test_claude_secondmate_launch_carries_the_attribution_policy() {
@@ -2451,7 +2531,7 @@ claude_expected_launch() {  # <launch> <home> <id> <permission-flag>
   [ "$(printf '%s' "$doorbell" | "$ROOT/bin/fm-operational-input.sh" doorbell-kind)" = launch-brief ] \
     || doorbell="not a launch-brief doorbell"
   quoted="'$(printf '%s' "$doorbell" | sed "s/'/'\\\\''/g")'"
-  printf '%s' "export COMPACT_ADVISER_DISABLE=1; $(task_inbox_export "$2" "$3")$(fm_test_launch_git_prefix "$1")env -u CURSOR_AGENT -u CURSOR_INVOKED_AS -u GEMINI_CLI CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false CLAUDE_CODE_SEND_FEEDBACK=0 claude $4 $(claude_worker_add_dirs "$2" "$3")--settings '{\"feedbackDrafts\":\"off\",\"attribution\":{\"commit\":\"\",\"pr\":\"\",\"sessionUrl\":false}}' $CLAUDE_CONTROL_CHANNEL_FLAG $quoted"
+  printf '%s' "export COMPACT_ADVISER_DISABLE=1; $(task_inbox_export "$2" "$3")$(fm_test_launch_git_prefix "$1")env -u CURSOR_AGENT -u CURSOR_INVOKED_AS -u GEMINI_CLI CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false CLAUDE_CODE_SEND_FEEDBACK=0 claude $4 $(claude_worker_add_dirs "$2" "$3")--settings '{\"feedbackDrafts\":\"off\",\"autoCompactWindow\":200000,\"attribution\":{\"commit\":\"\",\"pr\":\"\",\"sessionUrl\":false}}' $CLAUDE_CONTROL_CHANNEL_FLAG $quoted"
 }
 
 test_claude_permission_mode_absent_defaults_to_bypass() {
@@ -2797,6 +2877,9 @@ test_claude_crewmate_launch_carries_the_attribution_policy
 test_keep_ai_trailers_omits_attribution_settings_and_strip_hooks
 test_keep_ai_trailers_reaches_secondmate_crew_launches
 test_claude_secondmate_launch_carries_the_attribution_policy
+test_claude_worker_compact_window_defaults_and_overrides
+test_claude_compact_window_invalid_refuses_before_endpoint_or_metadata
+test_compact_window_leaves_other_harnesses_and_secondmates_unchanged
 test_active_dispatch_profile_does_not_block_secondmate_launch
 
 echo "# all fm-spawn-dispatch-profile tests passed"

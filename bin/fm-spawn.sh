@@ -538,7 +538,9 @@
 #                  Firstmate channel directories (claude_add_dirs_flag below;
 #                  supplies its own trailing space, empty never used)
 #     __CLAUDESETTINGS__ the single claude --settings value: a quoted inline
-#                  JSON object for a crewmate or scout, or a quoted path to
+#                  JSON object for a crewmate or scout (feedbackDrafts,
+#                  autoCompactWindow from config/claude-compact-window, and
+#                  attribution), or a quoted path to
 #                  state/<task-id>.claude-settings.json for a secondmate
 #     __PIBIN__    quoted concrete Pi-family executable path resolved from PATH
 #     __PITUIMODE__ optional --tui-mode regular when that executable advertises it
@@ -3389,6 +3391,39 @@ case "$ARG3" in
     echo "error: unknown harness '$HARNESS'; pass a raw launch command to use an unverified adapter" >&2
     exit 1
   }
+  ;;
+esac
+
+# config/claude-compact-window: the autoCompactWindow token count a crewmate or
+# scout Claude launch carries in its inline --settings JSON, so a long worker
+# session compacts before each turn re-reads hundreds of thousands of tokens.
+# Absent means 200000. Claude Code reads the top-level autoCompactWindow key as
+# an integer token count of at least 100000 (code.claude.com/docs/en/model-config,
+# "Set the auto-compact window"). Read only when this launch carries the inline
+# worker settings, before any mutation, so a malformed file refuses that launch
+# instead of silently running on Claude's own window, and never affects another
+# harness or a secondmate.
+CLAUDE_COMPACT_WINDOW=200000
+case "$LAUNCH" in
+*__CLAUDESETTINGS__*)
+  if [ "$KIND" != secondmate ]; then
+    CLAUDE_COMPACT_PRESENT=$(fm_config_source_present "$CONFIG/claude-compact-window") || exit 1
+    if [ "$CLAUDE_COMPACT_PRESENT" = 1 ]; then
+      if [ ! -f "$CONFIG/claude-compact-window" ] || [ ! -r "$CONFIG/claude-compact-window" ]; then
+        echo "error: config/claude-compact-window must be a readable regular file holding one whole token count of at least 100000" >&2
+        exit 1
+      fi
+      CLAUDE_COMPACT_WINDOW=$(tr -d '[:space:]' <"$CONFIG/claude-compact-window" || true)
+      case "$CLAUDE_COMPACT_WINDOW" in
+      '' | *[!0-9]* | 0*) CLAUDE_COMPACT_VALID=0 ;;
+      *) if [ "${#CLAUDE_COMPACT_WINDOW}" -le 9 ] && [ "$CLAUDE_COMPACT_WINDOW" -ge 100000 ]; then CLAUDE_COMPACT_VALID=1; else CLAUDE_COMPACT_VALID=0; fi ;;
+      esac
+      if [ "$CLAUDE_COMPACT_VALID" != 1 ]; then
+        echo "error: config/claude-compact-window holds '$CLAUDE_COMPACT_WINDOW'; it must be one whole token count from 100000 to 999999999 (absent means 200000)" >&2
+        exit 1
+      fi
+    fi
+  fi
   ;;
 esac
 
@@ -7658,7 +7693,7 @@ case "$LAUNCH" in
   if [ "$KIND" = secondmate ]; then
     LAUNCH=${LAUNCH//__CLAUDESETTINGS__/$(shell_quote "$STATE_REAL/$ID.claude-settings.json")}
   else
-    claude_settings="'{\"feedbackDrafts\":\"off\"__CLAUDEATTRIBUTION__}'"
+    claude_settings="'{\"feedbackDrafts\":\"off\",\"autoCompactWindow\":${CLAUDE_COMPACT_WINDOW}__CLAUDEATTRIBUTION__}'"
     LAUNCH=${LAUNCH//__CLAUDESETTINGS__/$claude_settings}
   fi
   ;;
