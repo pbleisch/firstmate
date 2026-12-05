@@ -97,6 +97,7 @@ Each effective `FM_HOME` contains private operational directories.
 - Captain preferences and optional shared captain preferences.
 - Learnings, backlog, briefs, scout reports, optional task status archives, and the optional per-task no-mistakes pipeline-spend ledger.
 - Per-project vision records under `data/visions/` and the dated `/course` reports they are assessed in.
+- The [default-choices log](#default-choices-log-datadefault-choicesmd) of easy-to-undo choices firstmate made on its own recommendation.
 - Explicitly installed content-addressed extension packages under `data/extensions/packages/`.
 
 `state/` holds runtime records:
@@ -1146,6 +1147,23 @@ Each record is a Markdown file titled `# Vision: <name>`, with these bullets in 
 - **Sources:** the captain's own words with their date, plus any charter, plan, or report the text came from.
 
 Free-form notes may follow the bullets; `/course` treats them as context, never as success criteria.
+
+## Default choices log (data/default-choices.md)
+
+On work under a plan the captain approved, firstmate takes its own recommendation on a choice that is easy to undo and logs it in `data/default-choices.md`; irreversible, outward-facing, spending, security, and merge choices still go to the captain.
+The file is gitignored and home-local.
+Each entry is one Markdown list line with five fields separated by ` | `: date, project, choice, why, and how to undo.
+
+```markdown
+- 2026-12-05 | tilt | Kept the old CSV column order | Matches the importer | Swap the columns back in export.py
+```
+
+Every line that starts with `- ` is an entry; headings, prose, and blank lines are ignored, and a line missing a field is still summarized as written.
+Append new entries rather than rewriting old ones; an entry line identical to one already summarized is not posted again.
+
+`bin/fm-default-choices-summary.sh arm` registers a watcher check that posts the entries not yet summarized as one Trough story a day, each with how to undo it, and posts nothing when there are none.
+It rides the existing authenticated watcher-check sweep, so no separate scheduler is installed; `disarm` removes the check but keeps its record of summarized entries, so re-arming never re-posts them.
+The script header owns the daily gate, the summary hour, the state record, and how a missing `trough` or failed post is reported.
 
 ## External memory tiers (Memory layering section)
 
