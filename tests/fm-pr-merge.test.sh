@@ -584,7 +584,7 @@ write_forgejo_pr_json() {
 # count), regardless of any state= override.
 write_forgejo_status_json() {
   local file=$1 kv key value
-  local state=success total=1
+  local state=success total=1 statuses i
   shift
   for kv in "$@"; do
     key=${kv%%=*}
@@ -598,8 +598,15 @@ write_forgejo_status_json() {
   if [ "$total" = 0 ]; then
     printf '{"state":"","total_count":0,"statuses":[]}\n' > "$file"
   else
-    printf '{"state":"%s","total_count":%s,"statuses":[%s]}\n' "$state" "$total" \
-      "$(seq "$total" | sed "s/.*/{\"context\":\"ci-&\",\"status\":\"$state\"}/" | paste -sd, -)" \
+    # Built in a loop rather than a quoted sed inside "$(...)": stock macOS
+    # Bash 3.2 brace-expands the {...,...} in that nested quoting and splits
+    # the list into separate printf arguments.
+    statuses=
+    for i in $(seq "$total"); do
+      [ -z "$statuses" ] || statuses="$statuses,"
+      statuses="$statuses{\"context\":\"ci-$i\",\"status\":\"$state\"}"
+    done
+    printf '{"state":"%s","total_count":%s,"statuses":[%s]}\n' "$state" "$total" "$statuses" \
       > "$file"
   fi
 }
