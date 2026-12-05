@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Clean deck</title>
+<style>
+  /* A style comment may say anything — it is not visible text. */
+  body { margin: 0; font: 32px/1.3 sans-serif; }
+  section.slide { position: absolute; inset: 0; display: none; padding: 60px; box-sizing: border-box; }
+  section.slide.on { display: block; }
+</style>
+</head>
+<body>
+<section class="slide on" id="s-title"><h1>A clean deck</h1><p>Three short slides that fit.</p></section>
+<section class="slide" id="s-body"><h2>Middle</h2><p>Plain dashes - like this one - are fine.</p></section>
+<section class="slide" id="s-end"><h2>End</h2><p>Nothing runs off this slide.</p></section>
+<script>
+  // Script text is not visible text either — this em dash is ignored.
+  const slides = [...document.querySelectorAll('section.slide')];
+  let i = 0;
+  const show = (n) => { i = Math.max(0, Math.min(slides.length - 1, n)); slides.forEach((s, k) => s.classList.toggle('on', k === i)); };
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'ArrowRight') show(i + 1);
+    if (e.key === 'ArrowLeft') show(i - 1);
+    if (e.key === 'Home') show(0);
+  });
+</script>
+</body>
+</html>

@@ -1,0 +1,23 @@
+# Banned phrases for bin/fm-deck-check.sh.
+# One literal phrase per line, matched case-insensitively against a deck's or
+# document's visible text; a curly apostrophe matches a straight one.
+# Lines starting with # and blank lines are ignored. Add a line to ban a phrase.
+
+# The em dash: use a plain dash or two sentences.
+—
+
+# Compressed safety labels the captain-facing writing rules forbid (AGENTS.md section 9).
+fail-closed
+fails closed
+fail-open
+fails open
+fail loudly
+fails loudly
+
+# Pivot sentences and throat-clearing.
+here's the thing
+here is the thing
+worth noting
+worth knowing
+worth being straight about
+I owe you a correction

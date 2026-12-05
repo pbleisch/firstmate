@@ -1132,6 +1132,21 @@ test_scout_and_secondmate_load_decision_hold_policy() {
   pass "fm-brief.sh: investigation and visual-review completions load the shared decision policy"
 }
 
+test_ship_and_scout_run_the_deck_check_before_done() {
+  local home brief
+  home="$TMP_ROOT/deck-check-home"
+  mkdir -p "$home/data"
+  FM_HOME="$home" FM_ROOT_OVERRIDE="$ROOT" \
+    "$ROOT/bin/fm-brief.sh" sample-ship sample --mode local-only >/dev/null 2>&1
+  FM_HOME="$home" FM_ROOT_OVERRIDE="$ROOT" \
+    "$ROOT/bin/fm-brief.sh" sample-scout sample --scout >/dev/null 2>&1
+  for brief in "$home/data/sample-ship/brief.md" "$home/data/sample-scout/brief.md"; do
+    assert_grep "Before reporting done on any deck or document you made or changed, run \`bash '$ROOT/bin/fm-deck-check.sh' <file>\`" "$brief" \
+      "$brief did not ask the worker to run the deck check before done"
+  done
+  pass "fm-brief.sh: ship and scout briefs run the deck and document check before done"
+}
+
 test_scout_completion_write_exception_is_task_scoped() {
   local home id brief command
   home="$TMP_ROOT/scout completion home"
@@ -1743,6 +1758,7 @@ test_secondmate_directory_paths_are_absolute_and_output_is_stable
 test_pause_verb_override_renders_all_brief_scaffolds
 test_ship_and_scout_teach_validation_round_pause
 test_scout_and_secondmate_load_decision_hold_policy
+test_ship_and_scout_run_the_deck_check_before_done
 test_scout_completion_write_exception_is_task_scoped
 test_scout_and_secondmate_scaffold
 test_scout_lavish_line_follows_presentation_floor
