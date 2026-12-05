@@ -15,7 +15,7 @@
 # Usage:
 #   fm-pr-merge.sh <task-id> <pr-url> [--attended-override] [--allow-red <check>]
 #     [--allow-missing <check>] [--allow-no-pipeline] [--allow-content <guard>]...
-#     [--secondmate-pr] [-- <forge merge flags>]
+#     [--secondmate-pr | --landing-undo] [-- <forge merge flags>]
 #   fm-pr-merge.sh -h | --help
 #
 # Merge method on GitHub defaults to --squash when the caller passes none of
@@ -215,7 +215,7 @@
 # explicit captain instruction and never skips the live green check, the
 # away-record read, or a captain hold.
 #
-# Usage: fm-pr-merge.sh <task-id> <pr-url> [--attended-override] [--allow-red <check-name>] [--allow-missing <check-name>] [--allow-no-pipeline] [--allow-content <guard>]... [--secondmate-pr] [-- <extra forge merge args>]
+# Usage: fm-pr-merge.sh <task-id> <pr-url> [--attended-override] [--allow-red <check-name>] [--allow-missing <check-name>] [--allow-no-pipeline] [--allow-content <guard>]... [--secondmate-pr | --landing-undo] [-- <extra forge merge args>]
 #
 # --secondmate-pr merges a Forgejo pull request a registered second mate
 # reported, named by a second mate PR record id instead of a task id. The record
@@ -226,6 +226,18 @@
 # and the merge outcome are still this home's own. The merge is refused unless
 # the record holds a recorded captain instruction and its reported_pr= is
 # exactly the requested URL, and a record id is refused without the flag.
+#
+# --landing-undo does the same for the undo of a landing that broke the target
+# branch, named by an undo record id under state/landing-undo/, which
+# bin/fm-landing-undo.py makes. The record must hold kind=landing-undo and
+# reported_pr= exactly the requested URL, and a record id is refused without
+# the flag. Every gate above still applies; the landing gate judges the pull
+# request as an undo only when bin/fm-landing-gate.py's undo check holds.
+#
+# In every mode, the content guard's stale-tree finding alone is set aside, and
+# recorded as waived, when that same undo check holds for the verified head on
+# the freshly fetched base: putting back the tree from before a broken landing
+# is exactly what an undo does. Every other finding still refuses.
 #
 # On GitLab, this script confirms the MR is actually merged before reporting it;
 # an auto-merge-queued or unconfirmed request leaves the poll armed and records
@@ -308,6 +320,7 @@ fi
 shift 2
 ATTENDED_OVERRIDE=false
 SECONDMATE_PR=false
+LANDING_UNDO=false
 ALLOW_NO_PIPELINE=false
 ALLOW_RED=()
 ALLOW_MISSING=()
@@ -371,6 +384,14 @@ while [ "$#" -gt 0 ]; do
       echo "error: --secondmate-pr takes no value" >&2
       exit 2
       ;;
+    --landing-undo)
+      LANDING_UNDO=true
+      shift
+      ;;
+    --landing-undo=*)
+      echo "error: --landing-undo takes no value" >&2
+      exit 2
+      ;;
     --) shift; break ;;
     *) break ;;
   esac
@@ -396,6 +417,10 @@ if [ "${#ALLOW_RED[@]}" -gt 0 ]; then
 fi
 if [ "$SECONDMATE_PR" = true ] && [ "$PROVIDER" != forgejo ]; then
   echo "error: --secondmate-pr supports only Forgejo pull requests, whose head this path can bind when the instruction is recorded" >&2
+  exit 2
+fi
+if [ "$LANDING_UNDO" = true ] && { [ "$SECONDMATE_PR" = true ] || [ "$PROVIDER" != forgejo ]; }; then
+  echo "error: --landing-undo supports only Forgejo pull requests and does not combine with --secondmate-pr" >&2
   exit 2
 fi
 if [ "${#ALLOW_CONTENT[@]}" -gt 0 ] && [ "$PROVIDER" = gitlab ]; then
@@ -565,6 +590,12 @@ if [ "$SECONDMATE_PR" = true ]; then
     echo "error: PR merge refused: no second mate PR record is armed for $ID" >&2
     exit 1
   }
+elif [ "$LANDING_UNDO" = true ]; then
+  RECORD_STATE="$STATE/landing-undo"
+  fm_backlog_directory_present "$RECORD_STATE" "landing undo record directory" || {
+    echo "error: PR merge refused: no landing undo record exists for $ID" >&2
+    exit 1
+  }
 fi
 META="$RECORD_STATE/$ID.meta"
 
@@ -585,6 +616,8 @@ fm_lease_forbid_branch "PR merge (fm-pr-merge)" --away-relocated
 if [ ! -f "$META" ] || [ -L "$META" ]; then
   if [ "$SECONDMATE_PR" = true ]; then
     echo "error: PR merge refused: no second mate PR record is armed for $ID, so no captain instruction names this pull request" >&2
+  elif [ "$LANDING_UNDO" = true ]; then
+    echo "error: PR merge refused: no landing undo record exists for $ID" >&2
   else
     echo "error: task metadata is unavailable" >&2
   fi
@@ -602,8 +635,16 @@ if [ "$SECONDMATE_PR" = true ]; then
     echo "error: PR merge refused: second mate PR record $ID holds no recorded captain instruction naming $URL" >&2
     exit 1
   fi
+elif [ "$LANDING_UNDO" = true ]; then
+  if [ "$(merge_record_value kind)" != landing-undo ] || [ "$(merge_record_value reported_pr)" != "$URL" ]; then
+    echo "error: PR merge refused: landing undo record $ID does not name $URL" >&2
+    exit 1
+  fi
 elif [ "$(merge_record_value kind)" = secondmate-pr ]; then
   echo "error: PR merge refused: $ID is a second mate PR record; merge it through bin/fm-secondmate-pr-merge.sh" >&2
+  exit 1
+elif [ "$(merge_record_value kind)" = landing-undo ]; then
+  echo "error: PR merge refused: $ID is a landing undo record; it merges only with --landing-undo" >&2
   exit 1
 fi
 if ! fm_backlog_meta_spawn_gen_optional "$META" "$RECORD_STATE"; then
@@ -1611,7 +1652,7 @@ require_bound_head() {
 # waived by name.
 run_content_guard() {  # <base> <forge-head-ref>
   local base=$1 forge_ref=$2
-  local wt branch hint hits='' line name waived='' unwaived='' verdict=pass
+  local wt branch hint hits='' line name waived='' unwaived='' verdict=pass undo='' named=''
   wt=$(grep '^worktree=' "$META" | tail -1 | cut -d= -f2- || true)
   branch=$(grep '^branch=' "$META" | tail -1 | cut -d= -f2- || true)
   [ -n "$branch" ] || branch="fm/$ID"
@@ -1637,8 +1678,15 @@ run_content_guard() {  # <base> <forge-head-ref>
   while IFS= read -r line; do
     [ -n "$line" ] || continue
     name=${line%%:*}
+    if [ "$name" = stale-tree ] && [ -z "$undo" ] \
+      && undo=$(FM_HOME="$FM_HOME" "$SCRIPT_DIR/fm-landing-gate.py" undo "$URL" --head "$FM_PR_MERGE_HEAD" \
+        --base "$FM_MERGE_GUARD_BASE_SHA" --repo "$wt" 2>/dev/null); then
+      waived="${waived:+$waived }$name"
+      printf 'content: stale-tree set aside for this undo: %s\n' "${undo#undo: }" >&2
+      continue
+    fi
     case " ${ALLOW_CONTENT[*]-} " in
-      *" $name "*) waived="${waived:+$waived }$name" ;;
+      *" $name "*) waived="${waived:+$waived }$name" named="${named:+$named }$name" ;;
       *) unwaived="${unwaived:+$unwaived
 }$line" ;;
     esac
@@ -1649,7 +1697,7 @@ HITS
   fm_merge_guard_record "$RECORD_STATE" "$ID" "$URL" "$FM_PR_MERGE_HEAD" "$base" \
     "$verdict" "$hits" "$waived" \
     || echo "warning: the content guard record for $URL could not be written" >&2
-  [ -z "$waived" ] || printf 'content: waived by the captain'"'"'s named override: %s\n' "$waived" >&2
+  [ -z "$named" ] || printf 'content: waived by the captain'"'"'s named override: %s\n' "$named" >&2
   [ -n "$unwaived" ] || return 0
   printf 'error: refusing to merge %s: the content guard found\n' "$URL" >&2
   printf '%s\n' "$unwaived" | sed 's/^/  - /' >&2

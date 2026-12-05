@@ -9,6 +9,8 @@
                        --by <who> --proof <path or url> [--producer person] [--version <v>]
                        [--plan <task> --value <n> [--guard-value <name>=<n>]... [--ceiling <n>]]
     fm-landing-gate.py adopt <project> <candidate dir> [--words <the person's words>]
+    fm-landing-gate.py undo <pr-url> --head <sha> --base <sha> --repo <git dir>
+    fm-landing-gate.py resume <project> --words <the person's words>
     fm-landing-gate.py selftest
 
 bin/fm_gate_decide.py owns the decision and what evidence means. This script finds
@@ -37,8 +39,22 @@ A project's gate is the private directory data/charters/<project>.gate/:
                         a known mistake and every case has an outcome
     results.jsonl, answers in it too: what "record" wrote. decisions.jsonl: every decision with its
                         facts. cases.json, known-bad.json: saved cases that "adopt" replays
+    landings.jsonl      what happened on the target branch after each landing; bin/fm-landing-undo.py
+                        writes it and its header owns the rows
+    paused.json         two undos in a row paused landing; "resume" clears it
 
 A repository with no such directory has no gate. Removing the directory turns it off.
+
+An undo is the one change allowed to put old content back, and undo_of below is the only owner
+of when: its base is a landing that landings.jsonl records as broken (a check failed on the
+target branch after it, and again on one re-run), so nothing has landed since, and its head
+holds exactly the tree the target branch held just before that landing (the landing's first
+parent). "pr" then judges it as work "undo" with no changed paths, reading "restores" and
+"broken" from that record: an evidence kind with source = "restores" or "broken" and producer
+"firstmate". A gate whose rules name no undo work answers no LAND for it. "undo" prints
+"undo: <what it restores>" and exits 0 when the pull request is such an undo, else 1;
+bin/fm-pr-merge.sh asks it before setting aside the content guard's stale-tree finding, and
+only that one. While paused.json exists "pr" answers ASK with its question.
 
 A run script gets GATE_REPO, GATE_BASE, GATE_HEAD and GATE_PATHS (the changed paths that
 called for it), or GATE_FILE. Exit 0 is a pass, 10 a fail, anything else no result; its
@@ -286,12 +302,75 @@ def finish(gate, config, facts, link):
     return EXIT[answer]
 
 
+def undo_of(gate, repo, base, head):
+    """The broken landing <head> undoes on <base>, with what it restores, or None."""
+    broken = [r for r in jsonl(gate / "landings.jsonl") if r.get("landing") == base and r.get("state") == "broken"]
+    if not broken:
+        return None
+    git = lambda *c: subprocess.run(["git", "-C", repo, *c], capture_output=True, text=True).stdout.strip()
+    before, tree = git("rev-parse", "--verify", "-q", base + "^1^{tree}"), git("rev-parse", "--verify", "-q", head + "^{tree}")
+    if not before or tree != before or broken[-1].get("restores") != before:
+        return None
+    return broken[-1]
+
+
+def paused(gate):
+    path = gate / "paused.json"
+    return json.loads(path.read_text()) if path.exists() else None
+
+
+def pause(gate, undone):
+    """Two undos in a row: stop landing and write the question for the person."""
+    project = gate.name[:-len(".gate")]
+    names = lambda r: ", ".join(r.get("failing") or ["its checks"])
+    path = gate / "questions" / f"{project}-paused.md"
+    path.parent.mkdir(exist_ok=True)
+    path.write_text("\n".join([
+        f"**Keep landing {project} changes automatically?**",
+        f"**What changes:** two landings in a row broke the target branch and were undone: "
+        + "; ".join(f"{r['link']} (failed {names(r)})" for r in undone) + f". Nothing lands on {project} until you answer.",
+        "**Checked:** each failure held on a re-run, and each undo restored exactly the tree from before its landing.",
+        "**Choose:** (A) keep it paused and look first, *default*; (B) resume automatic landing.",
+        undone[-1]["link"]]) + "\n")
+    row = {"at": now(), "undone": [r["link"] for r in undone], "question": str(path)}
+    (gate / "paused.json").write_text(json.dumps(row, indent=1) + "\n")
+    return path
+
+
+def cmd_undo(a):
+    gate = gate_for(a.url)
+    u = gate and undo_of(gate, a.repo, a.base, a.head)
+    if not u:
+        print("undo: no - this is not the undo of a broken landing that restores the tree from before it")
+        return 1
+    print(f"undo: restores {u['restores'][:12]}, the tree before {u['link']}, after the target branch failed "
+          f"{', '.join(u.get('failing') or ['its checks'])} there")
+    return 0
+
+
+def cmd_resume(a):
+    gate = project_gate(a.project)
+    if not paused(gate):
+        print(f"{a.project} is not paused")
+        return 0
+    append(gate / "landings.jsonl", {"at": now(), "state": "resumed", "words": a.words})
+    (gate / "paused.json").unlink()
+    print(f"resumed: {a.project} lands again")
+    return 0
+
+
 def cmd_pr(a):
     gate = gate_for(a.url)
     if not gate:
         print("gate: NONE")
         return 0
     config = load(gate)
+    held = paused(gate)
+    if held:
+        print("gate: ASK")
+        print(f"gate-why: paused: two landings in a row were undone ({', '.join(held['undone'])})")
+        print(f"gate-question: {held['question']}")
+        return EXIT["ASK"]
     forge = Forge(a.url, a.login)
     git = lambda *c: subprocess.run(["git", "-C", a.repo, "-c", "core.quotePath=false", *c], capture_output=True, text=True)
     facts = {"work": "code", "on": a.head, "problems": []}
@@ -314,10 +393,16 @@ def cmd_pr(a):
         result, link = forge.jobs(a.head, "pull_request")[1].get(kind["job"], [UNKNOWN, ""])
         return result, {PASS: "", FAIL: f"CI job {kind['job']} failed"}.get(result, f"CI job {kind['job']} has not passed"), link
 
+    readers = {"job": job, "main": lambda k: main_state(forge, a.base, a.head), "merge-guard": lambda k: merge_guard(a.guard, a.head)}
+    undo = undo_of(gate, a.repo, a.base, a.head)
+    if undo:
+        facts.update(work="undo", paths=[])
+        failing = ", ".join(undo.get("failing") or ["its checks"])
+        readers.update(restores=lambda k: (PASS, f"restores {undo['restores'][:12]}, the tree before {undo['link']}", undo["link"]),
+                       broken=lambda k: (PASS, f"the target branch failed {failing} after {undo['link']}, and again on a re-run",
+                                         undo.get("proof") or undo["link"]))
     if facts["tested"] and facts["content"] == facts["tested"]:
-        collect(gate, config, facts, a.head, {"job": job, "main": lambda k: main_state(forge, a.base, a.head),
-                "merge-guard": lambda k: merge_guard(a.guard, a.head)},
-                {"GATE_REPO": a.repo, "GATE_BASE": a.base, "GATE_HEAD": a.head})
+        collect(gate, config, facts, a.head, readers, {"GATE_REPO": a.repo, "GATE_BASE": a.base, "GATE_HEAD": a.head})
     for name, kind in config["kinds"].items():             # the person named this pull request at this head
         if a.person_said and kind.get("ask"):
             facts.setdefault("evidence", []).append({"kind": name, "result": PASS, "content": facts["content"], "producer": "person",
@@ -539,12 +624,20 @@ def main():
     c.add_argument("project")
     c.add_argument("candidate")
     c.add_argument("--words")
+    c = sub.add_parser("undo")
+    c.add_argument("url")
+    for o in ("--head", "--base", "--repo"):
+        c.add_argument(o, required=True)
+    c = sub.add_parser("resume")
+    c.add_argument("project")
+    c.add_argument("--words", required=True)
     sub.add_parser("selftest")
     a = p.parse_args()
     if a.cmd == "selftest":
         selftest()
         return 0
-    return {"pr": cmd_pr, "attempts": cmd_attempts, "file": cmd_file, "record": cmd_record, "adopt": cmd_adopt}[a.cmd](a)
+    return {"pr": cmd_pr, "attempts": cmd_attempts, "file": cmd_file, "record": cmd_record, "adopt": cmd_adopt,
+            "undo": cmd_undo, "resume": cmd_resume}[a.cmd](a)
 
 
 if __name__ == "__main__":

@@ -158,6 +158,11 @@
 #                          sweep could not arm a second mate PR its standing
 #                          grant covers, or found a dependency change it
 #                          leaves for the captain (bin/fm-secondmate-pr-merge.sh)
+#   check: landing-undo: <lines>
+#                          with a landing gate under data/charters/, a landing
+#                          broke its target branch and was undone, kept on a
+#                          re-run, left alone, or paused its project
+#                          (bin/fm-landing-undo.py owns the lines)
 #   check: rejected unauthenticated state checks: <paths>
 #                          unsafe state checks were refused without execution
 #   check: rejected unauthenticated PR poll retirement receipts: <paths>
@@ -4027,6 +4032,16 @@ while :; do
         fm_wake_append check secondmate-pr-auto "$secondmate_pr_auto_reason" || exit 1
       fi
     fi
+    # Undo a landing that broke its target branch (bin/fm-landing-undo.py
+    # owns the narrow case and the lines it prints).
+    landing_undo_reason=
+    if compgen -G "${FM_DATA_OVERRIDE:-$FM_HOME/data}/charters/*.gate" >/dev/null; then
+      FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" run_check_capture "$SCRIPT_DIR/fm-landing-undo.sh" sweep || exit 1
+      if [ -n "$FM_CHECK_RESULT" ]; then
+        landing_undo_reason="check: landing-undo: $FM_CHECK_RESULT"
+        fm_wake_append check landing-undo "$landing_undo_reason" || exit 1
+      fi
+    fi
     for c in "$STATE"/*.check.sh; do
       [ -e "$c" ] || continue
       is_pr_poll=0
@@ -4149,6 +4164,7 @@ EOF
     touch "$STATE/.last-check"
     [ -z "$pr_register_reason" ] || wake "$pr_register_reason"
     [ -z "$secondmate_pr_auto_reason" ] || wake "$secondmate_pr_auto_reason"
+    [ -z "$landing_undo_reason" ] || wake "$landing_undo_reason"
     if [ -n "$contribution_check_output" ]; then
       wake "$contribution_check_output"
     fi
