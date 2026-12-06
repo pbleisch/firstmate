@@ -56,9 +56,12 @@ parent). "pr" then judges it as work "undo" with no changed paths, reading "rest
 bin/fm-pr-merge.sh asks it before setting aside the content guard's stale-tree finding, and
 only that one. While paused.json exists "pr" answers ASK with its question.
 
-A run script gets GATE_REPO, GATE_BASE, GATE_HEAD and GATE_PATHS (the changed paths that
+A run script gets GATE_REPO, GATE_BASE, GATE_HEAD, GATE_BRANCH (the pull request's head
+branch, empty when the forge could not be read) and GATE_PATHS (the changed paths that
 called for it), or GATE_FILE. Exit 0 is a pass, 10 a fail, anything else no result; its
-first output line is the detail.
+first output line is the detail. bin/gate-checks/approved-rules.py and decisions-ratified.py
+read a writ ledger: an approval that names the rule changes a step makes, and which
+decisions are ratified.
 
 "adopt" is the only way the rules, kinds and plans change: the gate stops with "rules" when
 they differ from what was adopted. It installs a candidate directory by itself only when every
@@ -374,9 +377,11 @@ def cmd_pr(a):
     forge = Forge(a.url, a.login)
     git = lambda *c: subprocess.run(["git", "-C", a.repo, "-c", "core.quotePath=false", *c], capture_output=True, text=True)
     facts = {"work": "code", "on": a.head, "problems": []}
+    head_ref = ""
     try:
         pr = forge.get(f"/pulls/{forge.number}")
-        branch = pr["head"]["ref"].split("/")[-1]
+        head_ref = pr["head"]["ref"]
+        branch = head_ref.split("/")[-1]
         facts.update(title=pr["title"], authors=[pr["user"]["login"], branch], attempts=1 + len(earlier_failures(gate, forge, a.url) - {a.head}))
         config["plan"] = config["plans"].get(branch, {})
     except Exception as e:
@@ -402,7 +407,8 @@ def cmd_pr(a):
                        broken=lambda k: (PASS, f"the target branch failed {failing} after {undo['link']}, and again on a re-run",
                                          undo.get("proof") or undo["link"]))
     if facts["tested"] and facts["content"] == facts["tested"]:
-        collect(gate, config, facts, a.head, readers, {"GATE_REPO": a.repo, "GATE_BASE": a.base, "GATE_HEAD": a.head})
+        collect(gate, config, facts, a.head, readers,
+                {"GATE_REPO": a.repo, "GATE_BASE": a.base, "GATE_HEAD": a.head, "GATE_BRANCH": head_ref})
     for name, kind in config["kinds"].items():             # the person named this pull request at this head
         if a.person_said and kind.get("ask"):
             facts.setdefault("evidence", []).append({"kind": name, "result": PASS, "content": facts["content"], "producer": "person",
