@@ -163,6 +163,11 @@
 #                          broke its target branch and was undone, kept on a
 #                          re-run, left alone, or paused its project
 #                          (bin/fm-landing-undo.py owns the lines)
+#   check: gate-audit: <lines>
+#                          with a landing gate under data/charters/, a
+#                          project's audit results have waited long enough,
+#                          or are numerous enough, to review
+#                          (bin/fm-landing-gate.py audit-sweep owns the lines)
 #   check: rejected unauthenticated state checks: <paths>
 #                          unsafe state checks were refused without execution
 #   check: rejected unauthenticated PR poll retirement receipts: <paths>
@@ -4042,6 +4047,16 @@ while :; do
         fm_wake_append check landing-undo "$landing_undo_reason" || exit 1
       fi
     fi
+    # Audit results that wait for review (bin/fm-landing-gate.py audit-sweep
+    # owns when a queue is due and the lines it prints).
+    gate_audit_reason=
+    if compgen -G "${FM_DATA_OVERRIDE:-$FM_HOME/data}/charters/*.gate" >/dev/null; then
+      FM_HOME="$FM_HOME" FM_STATE_OVERRIDE="$STATE" run_check_capture "$SCRIPT_DIR/fm-gate-audit-sweep.sh" || exit 1
+      if [ -n "$FM_CHECK_RESULT" ]; then
+        gate_audit_reason="check: gate-audit: $FM_CHECK_RESULT"
+        fm_wake_append check gate-audit "$gate_audit_reason" || exit 1
+      fi
+    fi
     for c in "$STATE"/*.check.sh; do
       [ -e "$c" ] || continue
       is_pr_poll=0
@@ -4165,6 +4180,7 @@ EOF
     [ -z "$pr_register_reason" ] || wake "$pr_register_reason"
     [ -z "$secondmate_pr_auto_reason" ] || wake "$secondmate_pr_auto_reason"
     [ -z "$landing_undo_reason" ] || wake "$landing_undo_reason"
+    [ -z "$gate_audit_reason" ] || wake "$gate_audit_reason"
     if [ -n "$contribution_check_output" ]; then
       wake "$contribution_check_output"
     fi

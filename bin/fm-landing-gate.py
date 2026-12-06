@@ -13,6 +13,9 @@
     fm-landing-gate.py resume <project> --words <the person's words>
     fm-landing-gate.py rebut <project> <kind> --head <sha> --by <task> --words <the worker's rebuttal>
     fm-landing-gate.py spend <project> [--since <YYYY-MM-DD>]
+    fm-landing-gate.py audit-queue <project> [--json]
+    fm-landing-gate.py audit-reviewed <project> <id> --review <path or url> --verdict confirmed|false-alarm|cant-tell...
+    fm-landing-gate.py audit-sweep
     fm-landing-gate.py selftest
 
 bin/fm_gate_decide.py owns the decision and what evidence means. This script finds
@@ -25,9 +28,10 @@ A project's gate is the private directory data/charters/<project>.gate/:
     rules.toml          repository = "https://host/owner/repo", max_attempts = 3
                         [work] code = ["build"]           standard evidence per kind of work
                         [[when]] paths = [], except = [], needs = []    evidence triggered by paths
-                        [digest] code = ["security"]      collected and shown in the notes, never judged
+                        [digest] code = ["security"]      deprecated spelling of audit mode for that work
     evidence/<kind>.toml  one file per kind; adding a kind is adding a file
                         about     what it shows
+                        mode      "enforced" (the default) or "audit"; anything else is refused at adopt
                         producer  who makes it: ci, firstmate, measurement, assessment, person
                         source    how it is read: job (with job = "<CI job>"), main, merge-guard,
                                   run (with run = ["<script>", args]), assessment, or recorded
@@ -44,6 +48,8 @@ A project's gate is the private directory data/charters/<project>.gate/:
                         the gate has none for that kind
     results.jsonl, answers in it too: what "record" wrote. decisions.jsonl: every decision with its
                         facts. cases.json, known-bad.json: saved cases that "adopt" replays
+    audit-reviews.jsonl one row per reviewed audit result: id, kind, on, review, verdicts.
+                        audit-tally.json: the counts per kind, rewritten from both at each review
     landings.jsonl      what happened on the target branch after each landing; bin/fm-landing-undo.py
                         writes it and its header owns the rows
     paused.json         two undos in a row paused landing; "resume" clears it
@@ -88,6 +94,29 @@ difference makes answers stricter, no past case moves to LAND, at least one know
 stopped, and at most 1 good landing in 20 is held up. Anything else, and every new plan, needs
 --words, the person's own.
 
+A kind's mode decides whether its result counts. An enforced kind counts as described above. An
+audit kind is collected and run wherever the rules would need it, and bin/fm_gate_decide.py judges
+it on its own, but its result, a failure, timeout or missing result included, never changes or
+holds up the answer. [digest] <work> = [kinds] is the old spelling: those kinds are audit for that
+work unless it needs them. Each audit result with a result is written to results.jsonl with
+mode = "audit", would (what it would have answered: LAND, REWORK or ASK) and findings (how many);
+a kind the gate reads itself (job, run, main, merge-guard) is written there too, with its source,
+for the review only, and never read back as evidence. The notes say
+"gate-note: audit: <kind>: <n> findings; would have answered <answer>" and one
+"audit: <kind>: finding:" line each; an audit assessment's findings are never follow-ups. An
+audit assessment that comes back after its change landed is read by "audit-sweep".
+
+"audit-queue" lists the audit results to review: not yet reviewed, and carrying findings or
+answering REWORK or ASK where the gate's newest answer on that head was LAND; then the tally per
+kind. "audit-reviewed" marks one reviewed, with a pointer to the review and a verdict per finding
+it judged. "audit-sweep" runs in the watcher's check sweep while a gate exists: it reads finished
+audit assessments, then prints one line per project whose queue has an item older than
+FM_GATE_AUDIT_AFTER_HOURS (4) or more than FM_GATE_AUDIT_OVER (5) items, once per new item and
+again a day later while it waits; state/gate-audit/<project>.json remembers what it said. The
+.agents/skills/gate-audit-review skill owns what firstmate does with that line. "adopt" names each
+change of mode ("security moves from audit to enforced"), which always needs --words, and the
+replay never counts an audit kind as changing an answer.
+
 Output of pr and file: "gate: LAND|WAIT|REWORK|ASK|NONE", then "gate-why:" and "gate-note:" lines.
 ASK adds "gate-question: <file>", the five lines to put to the person. WAIT is a REWORK where
 evidence is still to come. Exit 0 LAND or NONE, 10 REWORK, 11 WAIT, 20 ASK, anything else an error.
@@ -105,7 +134,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.dont_write_bytecode = True
-from fm_gate_decide import ASK, FAIL, LAND, PASS, REWORK, UNKNOWN, decide, needed, selftest  # noqa: E402
+from fm_gate_decide import (ASK, AUDIT, ENFORCED, FAIL, LAND, MODES, PASS, REWORK, UNKNOWN, WAIT, alone,  # noqa: E402
+                            audited, decide, is_audit, needed, selftest)
 
 try:
     import tomllib
@@ -114,6 +144,8 @@ except ImportError:
 
 HOME = Path(os.environ.get("FM_HOME") or Path(__file__).resolve().parent.parent)
 CHARTERS = Path(os.environ.get("FM_DATA_OVERRIDE") or HOME / "data") / "charters"
+STATE = Path(os.environ.get("FM_STATE_OVERRIDE") or HOME / "state")
+VERDICTS = ("confirmed", "false-alarm", "cant-tell")
 SHARED_CHECKS = Path(__file__).resolve().parent / "gate-checks"
 EXIT = {"LAND": 0, "NONE": 0, "REWORK": 10, "WAIT": 11, "ASK": 20}
 CONFIG_PARTS = ("rules.toml", "evidence/*.toml", "plans/*.toml", "checks/*")
@@ -240,8 +272,9 @@ def merge_guard(path, head):
     return (PASS if fields["verdict"] == "pass" else FAIL), "; ".join(v for k, v in lines if k == "hit"), path
 
 
-def assessment(gate, name, kind, facts, repo, base, head):
-    """A model assessment of this head -> a new evidence row, or None when results.jsonl already holds it."""
+def assessment(gate, name, kind, facts, repo, base, head, keep=None):
+    """A model assessment of this head -> a new evidence row, or None when results.jsonl already holds it.
+    keep(row) is what results.jsonl gets for a finished one: an audit kind's adds what it would have answered."""
     import fm_gate_assess as fa
     models, effort = kind.get("models") or fa.MODELS, kind.get("effort") or fa.EFFORT
     version = fa.version(models, effort)
@@ -266,42 +299,92 @@ def assessment(gate, name, kind, facts, repo, base, head):
             pending.unlink()
             raise
         with os.fdopen(fd, "w") as f:
-            json.dump({"batch": batch, "models": models, "at": now()}, f)
+            json.dump({"batch": batch, "models": models, "version": version, "at": now()}, f)
         return dict(row, result=UNKNOWN, detail=f"the assessment was submitted (Batch {batch})", proof=batch)
+    return read_batch(gate, pending, row, keep)
+
+
+def read_batch(gate, pending, row, keep=None):
+    """A submitted assessment -> its finished row, written to results.jsonl once, or a no-result row while it runs."""
+    import fm_gate_assess as fa
     job = json.loads(pending.read_text())
     got = fa.fetch(job["batch"])
     if got is None:
         return dict(row, result=UNKNOWN, detail=f"the assessment is running (Batch {job['batch']}, since {job['at']})", proof=job["batch"])
-    answers = [fa.answer(m, got.get(f"{name}-{i}")) for i, m in enumerate(job["models"])]
+    answers = [fa.answer(m, got.get(f"{row['kind']}-{i}")) for i, m in enumerate(job["models"])]
     result, detail = fa.combine(answers)
     row.update(result=result, detail=detail, proof=f"Batch {job['batch']}", at=now(), models=answers,
                cost_usd=round(sum(a.get("cost_usd", 0) for a in answers), 4), followups=fa.followups(answers))
-    append(log, row)
-    pending.unlink()
+    log = gate / "results.jsonl"
+    if not any(r.get("proof") == row["proof"] and r["kind"] == row["kind"] and r["on"] == row["on"] for r in jsonl(log)):
+        append(log, keep(row) if keep else row)                # the gate and the sweep may both read it
+    pending.unlink(missing_ok=True)
     return row
+
+
+def calibrated(gate, config):
+    """{assessment kind: its versions with a complete calibration run that holds a known mistake}"""
+    out = {}
+    for name, kind in config["kinds"].items():
+        path = gate / "calibration" / f"{name}.json"
+        if kind.get("producer") == "assessment" and path.exists():
+            runs = json.loads(path.read_text())
+            out[name] = [r["version"] for r in runs if any(c["expected"] == FAIL for c in r["cases"])
+                         and all(c.get("got") in (PASS, FAIL) and c.get("proof") for c in r["cases"])]
+    return out
+
+
+def findings(row):
+    """What one audit result found, a line each: an assessment's findings, or a failing check's detail."""
+    if row.get("producer") != "assessment" or "models" not in row:
+        return [row.get("detail") or "failed"] if row.get("result") == FAIL else []
+    seen, out = set(), []
+    for a in row["models"]:
+        for f in a.get("findings") or []:
+            if (f.get("title"), f.get("location")) not in seen:
+                seen.add((f.get("title"), f.get("location")))
+                out.append(f"{f.get('severity')}, {f.get('confidence')} confidence: {f.get('title')} at {f.get('location')}"
+                           f" - {f.get('exploit')} [{a['model']}]"[:400])
+    return out
+
+
+def stamp(row, name, facts, config):
+    """An audit kind's result as results.jsonl keeps it: what it would have answered, and how many findings."""
+    content = facts.get("content") or row.get("on")
+    judged = dict(facts, content=content, authors=facts.get("authors") or [], evidence=[dict(row, content=content)])
+    return dict(row, mode=AUDIT, would=alone(name, judged, config)[0], findings=len(findings(row)), at=row.get("at") or now())
+
+
+def keep_read(gate, entry, name, facts, config):
+    """Write an audit kind the gate reads itself to results.jsonl, once per result, for the review."""
+    row = {k: v for k, v in entry.items() if k != "content"}
+    if not any(r.get("source") == row["source"] and all(r.get(k) == row.get(k) for k in ("kind", "on", "result", "detail"))
+               for r in jsonl(gate / "results.jsonl")):
+        append(gate / "results.jsonl", stamp(row, name, facts, config))
 
 
 def collect(gate, config, facts, on, readers, env):
     """Add to facts the evidence each needed kind's definition says how to read, and put the
-    kinds that are only reported in facts["reported"], where no decision reads them."""
-    recorded = [r for r in jsonl(gate / "results.jsonl") if r["on"] == on]
+    audit kinds' results in facts["reported"], which only decide()'s audit reads."""
+    facts["calibrated"] = calibrated(gate, config)
+    # A row with a source is a copy of a result the gate reads itself, kept for the audit review.
+    recorded = [r for r in jsonl(gate / "results.jsonl") if r["on"] == on and "source" not in r]
     rows = {}                                              # the newest record per kind, maker and version counts
     for r in recorded:
         rows[r["kind"], r["producer"], r.get("version")] = dict(r, content=facts["content"])
-    need = needed(facts, config)
-    report = [k for k in config["rules"].get("digest", {}).get(facts.get("work"), []) if k not in need]
-    facts["evidence"] = [e for e in rows.values() if e["kind"] not in report]
-    facts["reported"] = [e for e in rows.values() if e["kind"] in report]
-    facts["calibrated"] = {}
-    for name, touched in [*need.items(), *((k, []) for k in report)]:
+    need, audit = needed(facts, config), audited(facts, config)
+    facts["evidence"] = [e for e in rows.values() if e["kind"] not in audit]
+    facts["reported"] = [e for e in rows.values() if e["kind"] in audit]
+    for name, touched in [*need.items(), *audit.items()]:
         kind = config["kinds"].get(name, {})
         source = kind.get("source")
         if source in (None, "recorded"):
             continue
-        into = facts["reported"] if name in report else facts["evidence"]
+        into = facts["reported"] if name in audit else facts["evidence"]
         if source == "assessment" and "assessment" in readers:
+            keep = (lambda r, n=name: stamp(r, n, facts, config)) if name in audit else None
             try:
-                row = readers["assessment"](name, kind)
+                row = readers["assessment"](name, kind, keep)
             except Exception as e:                         # an assessment that could not run is no result
                 row = {"kind": name, "result": UNKNOWN, "detail": f"the assessment could not run ({type(e).__name__}: {str(e)[:120]})",
                        "producer": "assessment", "by": "firstmate", "proof": ""}
@@ -316,14 +399,11 @@ def collect(gate, config, facts, on, readers, env):
         except Exception as e:                             # unreadable evidence is no result, never a pass
             result, detail, proof = UNKNOWN, f"could not be read ({type(e).__name__})", ""
         by = "ci" if source == "job" else "firstmate"
-        into.append({"kind": name, "result": result, "detail": detail, "proof": proof,
-                                  "content": facts["content"], "producer": kind.get("producer"), "by": by})
-    for name, kind in config["kinds"].items():
-        path = gate / "calibration" / f"{name}.json"
-        if kind.get("producer") == "assessment" and path.exists():
-            runs = json.loads(path.read_text())
-            facts["calibrated"][name] = [r["version"] for r in runs if any(c["expected"] == FAIL for c in r["cases"])
-                                         and all(c.get("got") in (PASS, FAIL) and c.get("proof") for c in r["cases"])]
+        entry = {"kind": name, "result": result, "detail": detail, "proof": proof,
+                 "content": facts["content"], "producer": kind.get("producer"), "by": by}
+        into.append(entry)
+        if name in audit and result in (PASS, FAIL):
+            keep_read(gate, dict(entry, on=on, source=source), name, facts, config)
 
 
 def question(config, facts, asks, passed, link):
@@ -359,7 +439,8 @@ def finish(gate, config, facts, link):
         facts["problems"] = facts.get("problems", []) + ["the rules differ from the ones that were adopted"]
     d = decide(facts, config)
     answer = "WAIT" if d["answer"] == REWORK and d["wait"] else d["answer"]
-    row = {"link": link, "on": facts.get("on"), "answer": answer, "why": d["why"], "rules": config["digest"][:12]}
+    row = {"link": link, "on": facts.get("on"), "answer": answer, "why": d["why"], "rules": config["digest"][:12],
+           "audit": [{"evidence": a["evidence"], "would": a["would"]} for a in d.get("audit", [])]}
     log = gate / "decisions.jsonl"
     last = next((r for r in reversed(jsonl(log)) if r["link"] == link), None)
     if not last or any(last.get(k) != row[k] for k in row):    # a waiting change is judged on every sweep
@@ -370,7 +451,7 @@ def finish(gate, config, facts, link):
     for p in d["passed"]:
         if config["kinds"].get(p["evidence"], {}).get("ask") and p["detail"]:
             print(f"gate-note: {p['evidence']}: {p['detail']}")
-    for line in assessment_notes(facts):
+    for line in assessment_notes(facts) + audit_notes(facts, d.get("audit", [])):
         print(f"gate-note: {line}")
     asks = d["why"] if answer == ASK else d.get("ask_now", [])
     asks = [w for w in asks if w["state"] == "ask"]
@@ -383,17 +464,31 @@ def finish(gate, config, facts, link):
 
 
 def assessment_notes(facts):
-    """What the assessments on this content cost and found beyond any block."""
+    """What the assessments on this content cost and, for an enforced kind, found beyond any block."""
     out = []
-    for reported, rows in ((False, facts.get("evidence") or []), (True, facts.get("reported") or [])):
+    for audit, rows in ((False, facts.get("evidence") or []), (True, facts.get("reported") or [])):
         for e in rows:
             if e.get("producer") != "assessment" or "models" not in e or e.get("content") != facts.get("content"):
                 continue
             models = " and ".join(a["model"] for a in e["models"])
             out.append(f"{e['kind']}: assessed by {models} for {e.get('cost_usd', 0):.2f} USD ({e['proof']})")
-            if reported and e["result"] == FAIL:
-                out.append(f"{e['kind']}: reported only, does not block: {e['detail']}")
-            out += [f"{e['kind']}: follow-up: {f}" for f in e.get("followups", [])]
+            out += [] if audit else [f"{e['kind']}: follow-up: {f}" for f in e.get("followups", [])]
+    return out
+
+
+def audit_notes(facts, audit):
+    """What each audit kind found on this content and would have answered; it changed nothing."""
+    out = []
+    for a in audit:
+        name = a["evidence"]
+        if a["would"] == WAIT:
+            out.append(f"audit: {name}: no result yet" + (f": {a['detail']}" if a["detail"] else ""))
+            continue
+        rows = [e for e in facts.get("reported") or [] if e.get("kind") == name and e.get("result") in (PASS, FAIL)
+                and e.get("content") == facts.get("content")]
+        found = list(dict.fromkeys(f for e in rows for f in findings(e)))
+        out.append(f"audit: {name}: {len(found)} finding{'' if len(found) == 1 else 's'}; would have answered {a['would']}")
+        out += [f"audit: {name}: finding: {f}" for f in found]
     return out
 
 
@@ -491,7 +586,7 @@ def cmd_pr(a):
         return result, {PASS: "", FAIL: f"CI job {kind['job']} failed"}.get(result, f"CI job {kind['job']} has not passed"), link
 
     readers = {"job": job, "main": lambda k: main_state(forge, a.base, a.head), "merge-guard": lambda k: merge_guard(a.guard, a.head),
-               "assessment": lambda name, k: assessment(gate, name, k, facts, a.repo, a.base, a.head)}
+               "assessment": lambda name, k, keep: assessment(gate, name, k, facts, a.repo, a.base, a.head, keep)}
     undo = undo_of(gate, a.repo, a.base, a.head)
     if undo:
         facts.update(work="undo", paths=[])
@@ -549,6 +644,134 @@ def cmd_spend(a):
     return 0
 
 
+def row_id(row):
+    return hashlib.sha256(json.dumps(row, sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:10]
+
+
+def audit_results(gate):
+    """Every audit result results.jsonl keeps, with its id and the gate's newest answer and link for that head"""
+    last = {r.get("on"): r for r in jsonl(gate / "decisions.jsonl")}
+    return [dict(r, id=row_id(r), gate=last.get(r["on"], {}).get("answer", ""), link=last.get(r["on"], {}).get("link", ""))
+            for r in jsonl(gate / "results.jsonl") if r.get("mode") == AUDIT]
+
+
+def differs(r):
+    return r["gate"] == LAND and r.get("would") in (REWORK, ASK)
+
+
+def audit_queue(gate):
+    done = {r["id"] for r in jsonl(gate / "audit-reviews.jsonl")}
+    return [r for r in audit_results(gate) if r["id"] not in done and (r.get("findings") or differs(r))]
+
+
+def tally(gate):
+    """{kind: counts} over every audit result and review the gate keeps"""
+    out = {}
+    blank = lambda: dict.fromkeys(("results", "with_findings", "differed", "reviewed", *VERDICTS), 0)
+    for r in audit_results(gate):
+        t = out.setdefault(r["kind"], blank())
+        t["results"] += 1
+        t["with_findings"] += bool(r.get("findings"))
+        t["differed"] += differs(r)
+    for v in jsonl(gate / "audit-reviews.jsonl"):
+        t = out.setdefault(v["kind"], blank())
+        t["reviewed"] += 1
+        for verdict in v["verdicts"]:
+            t[verdict] += 1
+    return out
+
+
+def tally_line(kind, t):
+    return (f"tally: {kind}: {t['results']} results, {t['with_findings']} with findings, {t['differed']} would have answered "
+            f"otherwise; {t['reviewed']} reviewed: {t['confirmed']} confirmed, {t['false-alarm']} false alarms, "
+            f"{t['cant-tell']} can't tell")
+
+
+def harvest(gate, config):
+    """Read the finished assessments of audit kinds: a change that landed before its audit came
+    back is never judged again, so the sweep is where that result is kept."""
+    decisions = {r.get("on"): r for r in jsonl(gate / "decisions.jsonl")}
+    for pending in sorted((gate / "assessments").glob("*.json")):
+        head, _, name = pending.stem.partition("-")
+        kind, last = config["kinds"].get(name), decisions.get(head)
+        facts = dict((last or {}).get("facts") or {}, calibrated=calibrated(gate, config))
+        if (not re.fullmatch(r"[0-9a-f]{40}", head) or not isinstance(kind, dict) or kind.get("source") != "assessment"
+                or name not in (audited(facts, config) if last else [n for n in config["kinds"] if is_audit(n, config)])):
+            continue
+        try:
+            job = json.loads(pending.read_text())
+            row = {"kind": name, "on": head, "producer": "assessment", "by": "firstmate", "version": job.get("version")}
+            if not row["version"]:
+                import fm_gate_assess as fa
+                row["version"] = fa.version(job["models"], kind.get("effort") or fa.EFFORT)
+            read_batch(gate, pending, row, lambda r: stamp(r, name, facts, config))
+        except Exception as e:                             # read again on the next sweep
+            print(f"{gate.name}: {pending.name} could not be read ({type(e).__name__})", file=sys.stderr)
+
+
+def cmd_audit_queue(a):
+    gate = project_gate(a.project)
+    items = audit_queue(gate)
+    if a.json:
+        for r in items:
+            print(json.dumps(r, separators=(",", ":")))
+        return 0
+    print(f"audit-queue: {a.project}: {len(items)} to review")
+    for r in items:
+        print(f"{r['id']} {r['kind']} on {r['on'][:12]}: gate {r['gate'] or 'none'}, would have answered {r.get('would', WAIT)}, "
+              f"{r.get('findings', 0)} findings, at {r.get('at', '')} {r['link']}".rstrip())
+        print("\n".join(f"  finding: {f}" for f in findings(r)) or "  no finding")
+    for kind, t in sorted(tally(gate).items()):
+        print(tally_line(kind, t))
+    return 0
+
+
+def cmd_audit_reviewed(a):
+    gate = project_gate(a.project)
+    row = next((r for r in audit_results(gate) if r["id"] == a.id), None)
+    if not row:
+        sys.exit(f"error: {a.project} has no audit result {a.id}")
+    if any(r["id"] == a.id for r in jsonl(gate / "audit-reviews.jsonl")):
+        sys.exit(f"error: {a.id} is already reviewed")
+    append(gate / "audit-reviews.jsonl", {"at": now(), "id": a.id, "kind": row["kind"], "on": row["on"], "review": a.review,
+                                          "verdicts": a.verdict})
+    t = tally(gate)
+    (gate / "audit-tally.json").write_text(json.dumps({"at": now(), "kinds": t}, indent=1) + "\n")
+    print(f"reviewed: {a.id} ({row['kind']} on {row['on'][:12]})")
+    print(tally_line(row["kind"], t[row["kind"]]))
+    return 0
+
+
+def cmd_audit_sweep(a):
+    after = float(os.environ.get("FM_GATE_AUDIT_AFTER_HOURS") or 4) * 3600
+    over = int(os.environ.get("FM_GATE_AUDIT_OVER") or 5)
+    when = lambda r: dt.datetime.fromisoformat(r["at"]).timestamp() if r.get("at") else 0
+    for gate in sorted(CHARTERS.glob("*.gate")):
+        if not (gate / "rules.toml").exists():
+            continue
+        project = gate.name[:-len(".gate")]
+        try:
+            harvest(gate, load(gate))
+            items = audit_queue(gate)
+        except Exception as e:
+            print(f"{project}: the audit queue could not be read ({type(e).__name__}: {e})", file=sys.stderr)
+            continue
+        clock = dt.datetime.now(dt.timezone.utc).timestamp()
+        if not items or (len(items) <= over and all(clock - when(r) < after for r in items)):
+            continue
+        record = STATE / "gate-audit" / f"{project}.json"
+        said = json.loads(record.read_text()) if record.exists() else {"ids": [], "at": now()}
+        ids = sorted(r["id"] for r in items)
+        if set(ids) <= set(said["ids"]) and clock - dt.datetime.fromisoformat(said["at"]).timestamp() < 86400:
+            continue
+        record.parent.mkdir(parents=True, exist_ok=True)
+        record.write_text(json.dumps({"ids": ids, "at": now()}) + "\n")
+        oldest = min((r.get("at", "") for r in items), default="")
+        print(f"{project}: {len(items)} audit results to review, the oldest from {oldest or 'an unknown time'}; "
+              f"bin/fm-landing-gate.py audit-queue {project}")
+    return 0
+
+
 def sha_of(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
@@ -579,6 +802,8 @@ def cmd_record(a):
     row = {"kind": a.kind, "on": a.head or sha_of(a.file), "result": a.result, "producer": producer, "by": a.by, "proof": a.proof, "at": now()}
     if a.version:
         row["version"] = a.version
+    if not target and producer != "person" and is_audit(a.kind, config):
+        row = stamp(row, a.kind, {"calibrated": calibrated(gate, config)}, config)
     if target and producer != "person":
         if a.value is None:
             sys.exit("error: a target needs --value")
@@ -610,7 +835,9 @@ def looser(old, new):
         out.append("more attempts before asking")
     if any(o.get(k) != n.get(k) for k in (set(o) | set(n)) - {"work", "when", "max_attempts"}):
         out.append("other settings change")
-    out += [f"the definition of {k} changes" for k, v in old["kinds"].items() if new["kinds"].get(k) != v]
+    out += moves(old, new)
+    bare = lambda v: {x: y for x, y in v.items() if x != "mode"} if isinstance(v, dict) else v
+    out += [f"the definition of {k} changes" for k, v in old["kinds"].items() if k not in new["kinds"] or bare(new["kinds"][k]) != bare(v)]
     out += [f"the plan {k} is new or removed" for k in set(old["plans"]) ^ set(new["plans"])]
     for k in set(old["plans"]) & set(new["plans"]):
         a, b = old["plans"][k], new["plans"][k]
@@ -628,6 +855,18 @@ def looser(old, new):
     if old.get("checks") != new.get("checks"):
         out.append("a check script changes")
     return out
+
+
+def modes(config):
+    """{kind: its mode}; a kind the deprecated [digest] table lists is audit"""
+    digest = {k for kinds in config["rules"].get("digest", {}).values() for k in kinds}
+    return {k: AUDIT if is_audit(k, config) or k in digest else ENFORCED for k in config["kinds"]}
+
+
+def moves(old, new):
+    """Each kind whose mode changes, said plainly"""
+    a, b = modes(old), modes(new)
+    return [f"{k} moves from {a[k]} to {b[k]}" for k in sorted(set(a) & set(b)) if a[k] != b[k]]
 
 
 def as_collected(case, config):
@@ -673,9 +912,18 @@ def cmd_adopt(a):
         return dict(load(d), checks={p.name: p.read_bytes() for p in d.glob("checks/*") if p.is_file()})
     new, first = whole(source), not (gate / "rules.toml").exists()
     missing = {k for c in [*new["rules"].get("work", {}).values(), *(r["needs"] for r in new["rules"].get("when", [])),
-                           *(p.get("evidence", []) for p in new["plans"].values())] for k in c} - set(new["kinds"])
+                           *new["rules"].get("digest", {}).values(), *(p.get("evidence", []) for p in new["plans"].values())]
+               for k in c} - set(new["kinds"])
     if missing:
         sys.exit(f"error: no definition file for {', '.join(sorted(missing))}")
+    unknown = sorted(f"{k} ({v['mode']!r})" for k, v in new["kinds"].items() if v.get("mode", ENFORCED) not in MODES)
+    if unknown:
+        sys.exit(f"error: unknown mode for {', '.join(unknown)}: a kind's mode is enforced or audit")
+    stray = sorted(f"{k} [{t}]" for k, v in new["kinds"].items() for t, w in v.items() if isinstance(w, dict) and "mode" in w)
+    if stray:                                              # a mode under a table would be read as enforced
+        sys.exit(f"error: mode is set inside a table for {', '.join(stray)}: put it above the first table")
+    if new["rules"].get("digest"):
+        print('note: [digest] is the old spelling of audit mode: list the kind where it is needed and give its definition mode = "audit"')
     if first:
         why, summary = ["this is a new gate"], ""
     else:
@@ -684,6 +932,8 @@ def cmd_adopt(a):
         cases = json.loads((gate / "cases.json").read_text()) if (gate / "cases.json").exists() else []
         cases += [r["facts"] for r in jsonl(gate / "decisions.jsonl") if r["answer"] == LAND]
         why = looser(old, new) if adopted(gate, old) else ["the rules in force were never adopted"]
+        for line in moves(old, new):
+            print(line)
         summary, held = replay(old, new, cases, bad)
         why += held
     if summary:
@@ -766,13 +1016,23 @@ def main():
     c = sub.add_parser("spend")
     c.add_argument("project")
     c.add_argument("--since")
+    c = sub.add_parser("audit-queue")
+    c.add_argument("project")
+    c.add_argument("--json", action="store_true")
+    c = sub.add_parser("audit-reviewed")
+    c.add_argument("project")
+    c.add_argument("id")
+    c.add_argument("--review", required=True)
+    c.add_argument("--verdict", action="append", choices=VERDICTS, required=True)
+    sub.add_parser("audit-sweep")
     sub.add_parser("selftest")
     a = p.parse_args()
     if a.cmd == "selftest":
         selftest()
         return 0
     return {"pr": cmd_pr, "attempts": cmd_attempts, "file": cmd_file, "record": cmd_record, "adopt": cmd_adopt,
-            "undo": cmd_undo, "resume": cmd_resume, "rebut": cmd_rebut, "spend": cmd_spend}[a.cmd](a)
+            "undo": cmd_undo, "resume": cmd_resume, "rebut": cmd_rebut, "spend": cmd_spend, "audit-queue": cmd_audit_queue,
+            "audit-reviewed": cmd_audit_reviewed, "audit-sweep": cmd_audit_sweep}[a.cmd](a)
 
 
 if __name__ == "__main__":

@@ -24,6 +24,12 @@ trigger, and what its approved plan lists. Each needed kind is then judged:
 LAND needs every one of them to pass. A fail is REWORK. An unknown is REWORK with
 wait=true, meaning the evidence has to be produced, not the change fixed.
 
+Each kind has a mode. Enforced (the default) is all of the above. An audit kind
+(mode = "audit" in its definition, or listed in the deprecated [digest] table for
+the kind of work) is collected wherever it would be needed but never needed: its
+results, a failure included, never reach the answer. decide() judges it on its own
+as if it were enforced and returns that as "audit": what it would have answered.
+
 Properties (selftest):
   1. Missing, unreadable, stale or self-made evidence never gives LAND.
   2. Adding an assessment's result never turns REWORK or ASK into LAND, and a
@@ -31,20 +37,55 @@ Properties (selftest):
      failure is REWORK; a rebuttal makes it a question, never a pass.
   3. The person's answer settles questions only. It never sets aside a failure.
   4. An undo needs both the exact earlier content and a recorded failure.
+  5. An audit kind never changes the answer, whatever its result; it reports
+     what it would have answered.
 """
 import fnmatch
 import random
 import sys
 
-LAND, REWORK, ASK = "LAND", "REWORK", "ASK"
+LAND, REWORK, ASK, WAIT = "LAND", "REWORK", "ASK", "WAIT"
 PASS, FAIL, ASKS, UNKNOWN = "pass", "fail", "ask", "unknown"
+ENFORCED, AUDIT = "enforced", "audit"
+MODES = (ENFORCED, AUDIT)
 
 
 def hits(patterns, paths):
     return [p for p in paths if any(fnmatch.fnmatchcase(p, g) for g in patterns)]
 
 
+def is_audit(name, config):
+    """A kind whose definition says mode = "audit". Any other value is enforced, the stricter reading."""
+    kind = config["kinds"].get(name)
+    return isinstance(kind, dict) and kind.get("mode") == AUDIT
+
+
 def needed(facts, config):
+    """{kind: the changed paths that call for it} - the enforced kinds of wanted()"""
+    return {k: v for k, v in wanted(facts, config).items() if not is_audit(k, config)}
+
+
+def audited(facts, config):
+    """{kind: the changed paths that call for it} - the audit kinds of wanted(), and the
+    [digest] kinds of this kind of work that are not needed"""
+    want = wanted(facts, config)
+    out = {k: v for k, v in want.items() if is_audit(k, config)}
+    for k in config["rules"].get("digest", {}).get(facts.get("work"), []):
+        if k not in want or k in out:
+            out.setdefault(k, [])
+    return out
+
+
+def alone(name, facts, config):
+    """What one kind would have answered on its own, judged as if it were enforced"""
+    kinds = dict(config["kinds"])
+    if isinstance(kinds.get(name), dict):
+        kinds[name] = dict(kinds[name], mode=ENFORCED)
+    state, detail = judge(name, facts, dict(config, kinds=kinds))
+    return {PASS: LAND, FAIL: REWORK, ASKS: ASK}.get(state, WAIT), detail
+
+
+def wanted(facts, config):
     """{kind: the changed paths that call for it} - the standard, triggered and planned sets"""
     rules, paths = config["rules"], facts.get("paths") or []
     need = {k: [] for k in rules.get("work", {}).get(facts.get("work"), [])}
@@ -139,7 +180,8 @@ def target_state(t, facts):
 
 
 def decide(facts, config):
-    """-> {answer, wait, why: [{evidence, state, detail, paths}], passed, ask_now}"""
+    """-> {answer, wait, why: [{evidence, state, detail, paths}], passed, ask_now,
+           audit: [{evidence, would, detail, paths}]}"""
     why, passed = [], []
 
     def note(name, state, detail, paths=()):
@@ -149,6 +191,15 @@ def decide(facts, config):
             why.append({"evidence": name, "state": state, "detail": detail, "paths": list(paths)})
 
     facts = dict(facts)
+    audit = []
+    if isinstance(facts.get("evidence"), list):         # an audit kind's results never reach the answer
+        kinds = audited(facts, config)
+        seen = facts["evidence"] + [e for e in facts.get("reported") or [] if isinstance(e, dict)]
+        for name in sorted(kinds):
+            would, detail = alone(name, dict(facts, evidence=[e for e in seen if e.get("kind") == name],
+                                             authors=facts.get("authors") or []), config)
+            audit.append({"evidence": name, "would": would, "detail": detail, "paths": kinds[name]})
+        facts["evidence"] = [e for e in facts["evidence"] if e.get("kind") not in kinds]
     if not isinstance(facts.get("authors"), list) or not facts["authors"]:
         note("facts", UNKNOWN, "who made this change could not be read")
         facts["authors"] = []
@@ -162,8 +213,8 @@ def decide(facts, config):
     if not facts.get("content"):
         note("content", UNKNOWN, "what would land could not be read")
     elif facts.get("tested") != facts["content"]:
-        return {"answer": REWORK, "wait": False, "passed": [], "why": [{"evidence": "content", "state": "behind", "paths": [],
-                "detail": "the tested content is not what would land: merge the target branch in and test again"}]}
+        return {"answer": REWORK, "wait": False, "passed": [], "audit": audit, "why": [{"evidence": "content", "state": "behind",
+                "paths": [], "detail": "the tested content is not what would land: merge the target branch in and test again"}]}
 
     need = needed(facts, config)
     if not config["rules"].get("work", {}).get(facts.get("work")):
@@ -182,14 +233,14 @@ def decide(facts, config):
     if fails and facts.get("attempts", 0) >= config["rules"].get("max_attempts", 3):
         asks = [{"evidence": "attempts", "state": ASKS, "paths": [],
                  "detail": f"still failing after {facts['attempts']} attempts: {fails[0]['evidence']}"}]
-        return {"answer": ASK, "wait": False, "why": asks + fails, "passed": passed}
+        return {"answer": ASK, "wait": False, "why": asks + fails, "passed": passed, "audit": audit}
     if len(why) > len(asks):
         stalled = {t["name"] for t in targets}           # asked about now; the rest of the work goes on
-        return {"answer": REWORK, "wait": not fails, "why": why, "passed": passed,
+        return {"answer": REWORK, "wait": not fails, "why": why, "passed": passed, "audit": audit,
                 "ask_now": [w for w in asks if w["evidence"] in stalled]}
     if asks:
-        return {"answer": ASK, "wait": False, "why": asks, "passed": passed}
-    return {"answer": LAND, "wait": False, "why": [], "passed": passed}
+        return {"answer": ASK, "wait": False, "why": asks, "passed": passed, "audit": audit}
+    return {"answer": LAND, "wait": False, "why": [], "passed": passed, "audit": audit}
 
 
 def selftest():
@@ -264,6 +315,17 @@ def selftest():
             assert answer(dict(f, evidence=f["evidence"] + [record("m", PASS, producer="measurement", **m)]), plan) != LAND
         assert answer(f, plan) != LAND
         assert answer(dict(f, evidence=f["evidence"] + [record("m", PASS, producer="measurement", values=[11])]), plan) == base
+        # 5: an audit kind never changes the answer, and says what it would have answered
+        audit = dict(config, kinds=dict(kinds, security={"producer": "assessment", "mode": AUDIT}),
+                     rules=dict(rules, work=dict(rules["work"], code=["build", "security"])))
+        digest = dict(config, rules=dict(rules, digest={"code": ["security"]}))
+        for result in (PASS, FAIL, UNKNOWN):
+            g = dict(f, calibrated={"security": ["1"]}, evidence=f["evidence"] + [record("security", result, version="1")])
+            for c in (audit, digest):
+                d = decide(g, c)
+                assert d["answer"] == base, (result, c["rules"])
+                assert [(a["evidence"], a["would"]) for a in d["audit"]] == [("security", {PASS: LAND, FAIL: REWORK}.get(result, WAIT))]
+        assert answer(f, audit) == base and answer(dict(f, evidence=f["evidence"] + [record("security", FAIL)]), audit) == base
     assert min(count.values()) > 500, count
     print("selftest ok:", count)
 

@@ -678,6 +678,10 @@
       "audience": "agent-runtime"
     },
     {
+      "path": ".agents/skills/gate-audit-review/SKILL.md",
+      "audience": "agent-runtime"
+    },
+    {
       "path": ".agents/skills/operational-home-layout/SKILL.md",
       "audience": "agent-runtime"
     },

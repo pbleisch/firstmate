@@ -163,13 +163,13 @@ test_decision_records_may_be_edited_but_not_changed() {
 
 # A gate that needs a review and the security assessment, a repository with one change,
 # and stand-ins for the forge and for ant: ant answers from the files in <home>/ant.
-make_assessed() {  # <name> <work> <report> -> home; the change is in <home>/repo at change
+make_assessed() {  # <name> <work> <digest> [<security mode>] -> home; the change is in <home>/repo at change
   local home="$TMP_ROOT/$1" new="$TMP_ROOT/$1/new" version
   mkdir -p "$home/data/charters" "$new/evidence" "$new/calibration" "$home/bin" "$home/ant"
   printf 'repository = "https://forge.example/o/r"\n[work]\ncode = [%s]\n[digest]\ncode = [%s]\n' "$2" "$3" > "$new/rules.toml"
   printf 'producer = "measurement"\nsource = "recorded"\n' > "$new/evidence/review.toml"
-  printf 'producer = "assessment"\nsource = "assessment"\n[ask]\nquestion = "Land it over the assessment?"\nchanges = "A model found a hole"\ndefault = "back"\n' \
-    > "$new/evidence/security.toml"
+  printf 'producer = "assessment"\nsource = "assessment"\n%s[ask]\nquestion = "Land it over the assessment?"\nchanges = "A model found a hole"\ndefault = "back"\n' \
+    "${4:+mode = \"$4\"$'\n'}" > "$new/evidence/security.toml"
   version=$(python3 "$ROOT/bin/fm_gate_assess.py" version)
   jq -n --arg v "$version" '[{version: $v, at: "t", cases: [{case: "S1", expected: "fail", got: "fail", proof: "p"}]}]' \
     > "$new/calibration/security.json"
@@ -345,20 +345,128 @@ test_a_medium_finding_does_not_block() {
   pass "a medium finding never blocks; it becomes a follow-up note"
 }
 
-test_a_reported_assessment_never_blocks() {
+test_a_digest_kind_is_audited() {
   local home out
   home=$(make_assessed report '"review"' '"security"')
   reviewed "$home"
   out=$(gate_pr "$home"; echo "rc=$GATE_RC")
-  assert_contains "$out" "rc=0" "report: a reported-only assessment held up the change: $out"
-  [ -s "$home/ant/request.json" ] || fail "report: the assessment was not submitted"
+  assert_contains "$out" "rc=0" "digest: a digest assessment held up the change: $out"
+  assert_contains "$out" "gate-note: audit: security: no result yet: the assessment was submitted" "digest: the wait was not noted: $out"
+  [ -s "$home/ant/request.json" ] || fail "digest: the assessment was not submitted"
   models_say "$home" "{\"verdict\": \"block\", \"summary\": \"hole\", \"findings\": [$(finding critical high 'setuid kept')]}" "$PASSES"
   out=$(gate_pr "$home"; echo "rc=$GATE_RC")
-  assert_contains "$out" "rc=0" "report: a reported-only block held up the change: $out"
-  assert_contains "$out" "gate-note: security: reported only, does not block: critical: setuid kept" "report: the finding was not reported: $out"
+  assert_contains "$out" "rc=0" "digest: a digest block held up the change: $out"
+  assert_contains "$out" "gate-note: audit: security: 1 finding; would have answered REWORK" "digest: the audit note is missing: $out"
+  assert_contains "$out" "gate-note: audit: security: finding: critical, high confidence: setuid kept at main.rs:1" \
+    "digest: the finding was not noted: $out"
+  jq -e 'select(.producer == "assessment") | .mode == "audit" and .would == "REWORK" and .findings == 1' \
+    "$home/data/charters/demo.gate/results.jsonl" > /dev/null || fail "digest: the result was not kept as an audit result"
   out=$(gate_pr "$home"; echo "rc=$GATE_RC")
-  assert_contains "$out" "rc=0" "report: the recorded block counted on the next run: $out"
-  pass "a reported-only assessment is shown and never blocks"
+  assert_contains "$out" "rc=0" "digest: the recorded block counted on the next run: $out"
+  out=$(gate "$home" adopt demo "$home/new" --words "again")
+  assert_contains "$out" "note: [digest] is the old spelling of audit mode" "digest: adopt did not say [digest] is deprecated: $out"
+  pass "a [digest] kind is an audit kind: shown with what it would have answered, and never blocks"
+}
+
+# A report gate whose extra check "short" fails on a long report: <name> <mode> -> home
+make_short() {
+  local home
+  home=$(make_gate "$1")
+  printf 'producer = "firstmate"\nsource = "run"\nrun = ["short.sh"]\n' > "$home/new/evidence/short.toml"
+  [ -z "$2" ] || printf 'mode = "%s"\n' "$2" >> "$home/new/evidence/short.toml"
+  mkdir "$home/new/checks"
+  # shellcheck disable=SC2016 # the script expands it, not this shell
+  printf '#!/bin/sh\n[ "$(wc -l < "$GATE_FILE")" -lt 3 ] && exit 0\necho too long\nexit 10\n' > "$home/new/checks/short.sh"
+  chmod +x "$home/new/checks/short.sh"
+  sed 's/"sources"/"sources", "short"/' "$home/new/rules.toml" > "$home/rules.tmp" && mv "$home/rules.tmp" "$home/new/rules.toml"
+  gate "$home" adopt demo "$home/new" --words "turn it on" > /dev/null || fail "$1: adopt failed"
+  printf '# R\n\n## Summary\n\nOne.\n' > "$home/report.md"
+  printf '%s\n' "$home"
+}
+
+test_an_audit_kind_never_changes_the_answer() {
+  local home out rc=0
+  home=$(make_short enforced "")
+  out=$(gate "$home" file demo report "$home/report.md" --author worker) || rc=$?
+  expect_code 10 "$rc" "audit: an enforced failing kind"
+  home=$(make_short audit audit)
+  out=$(gate "$home" file demo report "$home/report.md" --author worker) || fail "audit: a failing audit kind blocked: $out"
+  assert_contains "$out" "gate: LAND" "audit: the change did not land"
+  assert_contains "$out" "gate-note: audit: short: 1 finding; would have answered REWORK" "audit: the note is missing: $out"
+  assert_contains "$out" "gate-note: audit: short: finding: too long" "audit: the finding is missing: $out"
+  gate "$home" file demo report "$home/report.md" --author worker > /dev/null || fail "audit: the second run did not land"
+  jq -se '[.[] | select(.mode == "audit")] | length == 1 and .[0].source == "run" and .[0].would == "REWORK" and .[0].findings == 1' \
+    "$home/data/charters/demo.gate/results.jsonl" > /dev/null || fail "audit: the result was not kept once: $(cat "$home/data/charters/demo.gate/results.jsonl")"
+  # A check that cannot run, in audit mode, is no result and holds nothing up.
+  printf '#!/bin/sh\nexit 3\n' > "$home/new/checks/short.sh"
+  gate "$home" adopt demo "$home/new" --words "broken check" > /dev/null || fail "audit: adopt failed"
+  out=$(gate "$home" file demo report "$home/report.md" --author worker) || fail "audit: an audit kind that could not run blocked: $out"
+  assert_contains "$out" "gate-note: audit: short: no result yet: the check could not run" "audit: the missing result was not noted: $out"
+  pass "an audit kind runs and says what it would have answered, but a failure or no result never changes the answer"
+}
+
+test_a_mode_is_checked_and_its_change_named_at_adopt() {
+  local home out rc=0 digest
+  home=$(make_short modes audit)
+  digest=$(jq -r .digest "$home/data/charters/demo.gate/adopted.json")
+  sed 's/"audit"/"shadow"/' "$home/new/evidence/short.toml" > "$home/t" && mv "$home/t" "$home/new/evidence/short.toml"
+  out=$(gate "$home" adopt demo "$home/new" --words "yes" 2>&1) || rc=$?
+  [ "$rc" -ne 0 ] || fail "modes: an unknown mode was adopted"
+  assert_contains "$out" "unknown mode for short ('shadow')" "modes: the unknown mode was not named: $out"
+  assert_equals "$digest" "$(jq -r .digest "$home/data/charters/demo.gate/adopted.json")" "modes: the refused adoption changed the gate"
+  gate "$home" file demo report "$home/report.md" --author worker > /dev/null || fail "modes: the audit kind blocked"
+  # Another audit kind changes no past answer.
+  printf 'producer = "firstmate"\nsource = "run"\nrun = ["short.sh"]\nmode = "audit"\n' > "$home/new/evidence/terse.toml"
+  sed 's/"shadow"/"audit"/' "$home/new/evidence/short.toml" > "$home/t" && mv "$home/t" "$home/new/evidence/short.toml"
+  sed 's/"short"/"short", "terse"/' "$home/new/rules.toml" > "$home/t" && mv "$home/t" "$home/new/rules.toml"
+  out=$(gate "$home" adopt demo "$home/new" --words "another audit")
+  assert_contains "$out" "cases: 0 answers change" "modes: an audit kind changed the replay: $out"
+  # A mode under a table would silently read as enforced.
+  printf 'producer = "assessment"\nsource = "assessment"\n[ask]\nquestion = "q"\nchanges = "c"\nmode = "audit"\n' > "$home/new/evidence/sec.toml"
+  rc=0
+  out=$(gate "$home" adopt demo "$home/new" --words "yes" 2>&1) || rc=$?
+  [ "$rc" -ne 0 ] || fail "modes: a mode inside a table was adopted"
+  assert_contains "$out" "mode is set inside a table for sec [ask]" "modes: the stray mode was not named: $out"
+  rm "$home/new/evidence/sec.toml"
+  # Moving a kind to enforced is named, needs the person's words, and its replay counts it.
+  printf 'producer = "firstmate"\nsource = "run"\nrun = ["short.sh"]\n' > "$home/new/evidence/short.toml"
+  rc=0
+  out=$(gate "$home" adopt demo "$home/new") || rc=$?
+  expect_code 20 "$rc" "modes: a mode change without the person's words"
+  assert_contains "$out" "short moves from audit to enforced" "modes: the move was not named: $out"
+  assert_contains "$out" "PERSON: short moves from audit to enforced" "modes: the move did not need the person: $out"
+  assert_contains "$out" "cases: 1 answers change" "modes: the enforced kind did not count in the replay: $out"
+  pass "an unknown mode is refused at adopt, and a change of mode is named and needs the person's words"
+}
+
+test_audit_results_are_queued_for_review() {
+  local home out id
+  home=$(make_assessed queue '"review", "security"' '' audit)
+  reviewed "$home"
+  out=$(gate_pr "$home"; echo "rc=$GATE_RC")
+  assert_contains "$out" "rc=0" "queue: an audit assessment still to come held up the change: $out"
+  # The change lands before the models answer; the sweep reads the answer afterwards.
+  models_say "$home" "{\"verdict\": \"block\", \"summary\": \"hole\", \"findings\": [$(finding high high 'token logged')]}" "$PASSES"
+  out=$(FM_GATE_AUDIT_AFTER_HOURS=1 PATH="$home/bin:$PATH" gate "$home" audit-sweep)
+  assert_equals "" "$out" "queue: a fresh single item woke firstmate"
+  out=$(FM_GATE_AUDIT_AFTER_HOURS=0 PATH="$home/bin:$PATH" gate "$home" audit-sweep)
+  assert_contains "$out" "demo: 1 audit results to review" "queue: the due queue was not reported: $out"
+  [ -z "$(FM_GATE_AUDIT_AFTER_HOURS=0 gate "$home" audit-sweep)" ] || fail "queue: the same queue was reported twice"
+  out=$(gate "$home" audit-queue demo)
+  assert_contains "$out" "gate LAND, would have answered REWORK, 1 findings" "queue: the item is wrong: $out"
+  assert_contains "$out" "finding: high, high confidence: token logged at main.rs:1" "queue: the finding is missing: $out"
+  assert_contains "$out" "tally: security: 1 results, 1 with findings, 1 would have answered otherwise; 0 reviewed" "queue: no tally: $out"
+  id=$(gate "$home" audit-queue demo --json | jq -r .id)
+  gate "$home" audit-reviewed demo nothing --review r.md --verdict confirmed > /dev/null 2>&1 && fail "queue: an unknown id was marked"
+  out=$(gate "$home" audit-reviewed demo "$id" --review "$home/review.md" --verdict confirmed) || fail "queue: marking failed: $out"
+  assert_contains "$out" "1 reviewed: 1 confirmed, 0 false alarms, 0 can't tell" "queue: the tally did not count the review: $out"
+  gate "$home" audit-reviewed demo "$id" --review r.md --verdict confirmed > /dev/null 2>&1 && fail "queue: an item was reviewed twice"
+  assert_contains "$(gate "$home" audit-queue demo)" "audit-queue: demo: 0 to review" "queue: a reviewed item is still queued"
+  jq -e '.kinds.security.confirmed == 1 and .kinds.security.results == 1' "$home/data/charters/demo.gate/audit-tally.json" > /dev/null \
+    || fail "queue: the tally was not kept"
+  jq -e --arg r "$home/review.md" '.review == $r and .verdicts == ["confirmed"]' "$home/data/charters/demo.gate/audit-reviews.jsonl" > /dev/null \
+    || fail "queue: the review pointer was not kept"
+  pass "an audit result that found something is queued, reported once it is due, and marked reviewed with its verdicts"
 }
 
 # A home whose gate reads a writ ledger, with fakes on PATH for the forge, writ and corpus:
@@ -541,4 +649,7 @@ fm_test_run \
   test_an_assessment_that_did_not_finish_is_no_result \
   test_a_rebuttal_goes_to_the_person \
   test_a_medium_finding_does_not_block \
-  test_a_reported_assessment_never_blocks
+  test_a_digest_kind_is_audited \
+  test_an_audit_kind_never_changes_the_answer \
+  test_a_mode_is_checked_and_its_change_named_at_adopt \
+  test_audit_results_are_queued_for_review
