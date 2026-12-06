@@ -96,7 +96,7 @@ Each effective `FM_HOME` contains private operational directories.
 - Project and secondmate registries.
 - Captain preferences and optional shared captain preferences.
 - Learnings, backlog, briefs, scout reports, optional task status archives, and the optional per-task no-mistakes pipeline-spend ledger.
-- Per-project vision records under `data/visions/` and the dated `/course` reports they are assessed in.
+- Per-project vision records under `data/visions/` and the dated `course-<date>.md` reports the `reckon` skill assesses them in.
 - The [default-choices log](#default-choices-log-datadefault-choicesmd) of easy-to-undo choices firstmate made on its own recommendation.
 - Explicitly installed content-addressed extension packages under `data/extensions/packages/`.
 
@@ -1131,9 +1131,9 @@ There is no shared learnings file by captain decision.
 
 ## Project visions (data/visions/)
 
-A vision record states what success means for one project or effort, so the [`course` skill](../.agents/skills/course/SKILL.md) can assess progress against it.
+A vision record states what success means for one project or effort, so the `reckon` skill (shop's skill, which firstmate loads from the user's skill folders rather than this repository) can assess progress against it.
 `<name>` is the project's registry name, or a short kebab-case slug for an effort that is not one registered project.
-The record is private and gitignored with the rest of `data/`, created lazily, and holds only text the captain has confirmed: `/course` drafts live in its report until the captain confirms or corrects them.
+The record is private and gitignored with the rest of `data/`, created lazily, and holds only text the captain has confirmed: `reckon` drafts live in its report until the captain confirms or corrects them.
 Edit it with inspect-then-update; the captain may also edit it directly.
 
 Each record is a Markdown file titled `# Vision: <name>`, with these bullets in this order:
@@ -1142,11 +1142,11 @@ Each record is a Markdown file titled `# Vision: <name>`, with these bullets in 
 - **Success criteria:** nested bullets, each one observable enough that evidence can show it met or not.
 - **Current milestone:** the next target and what reaching it looks like.
 - **Stance:** `active`, `parked <YYYY-MM-DD>`, or `ended <YYYY-MM-DD>`, with the reason after a dash for the latter two.
-- **Review date:** `YYYY-MM-DD` when the vision itself is due for a fresh look; a passed date is a `/course` recommendation, not an expiry.
+- **Review date:** `YYYY-MM-DD` when the vision itself is due for a fresh look; a passed date is a `reckon` recommendation, not an expiry.
 - **Confirmed:** `YYYY-MM-DD` of the captain's latest confirmation or correction.
 - **Sources:** the captain's own words with their date, plus any charter, plan, or report the text came from.
 
-Free-form notes may follow the bullets; `/course` treats them as context, never as success criteria.
+Free-form notes may follow the bullets; `reckon` treats them as context, never as success criteria.
 
 ## Default choices log (data/default-choices.md)
 
