@@ -535,8 +535,10 @@ test_no_mistakes_dod_wording() {
     "no-mistakes DOD must render literal backticks around help"
   assert_grep "pass \`--intent\` as only this brief's \`## Captain's intent\`" "$brief" \
     "no-mistakes DOD must require --intent to be the Captain's intent subsection"
-  assert_grep "plus any later words the captain actually said" "$brief" \
-    "no-mistakes DOD must allow later captain words in --intent"
+  assert_grep "plus any later intent additions firstmate relays to you" "$brief" \
+    "no-mistakes DOD must allow later relayed intent additions in --intent"
+  assert_grep "completed statement of the captain's ask" "$brief" \
+    "no-mistakes DOD must describe the intent subsection as a completed statement, not raw captain words"
   assert_grep "Do not include \`## Firstmate spec\`" "$brief" \
     "no-mistakes DOD must keep Firstmate spec out of --intent"
   assert_grep "or your own decisions and tradeoffs" "$brief" \
