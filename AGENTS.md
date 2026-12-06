@@ -154,7 +154,7 @@ Route durable knowledge to its most specific owner:
 - Home-domain captain preferences and working style belong in `data/captain.md` after inspect-then-update.
 - Captain preferences shared across secondmate domains belong in the primary home's `data/captain-shared.md` under the `secondmate-provisioning` contract.
 - Fleet-local operational facts no declared tier owns belong in curated, home-local `data/learnings.md`.
-- A project's captain-confirmed vision and success criteria belong in `data/visions/<name>.md`, owned by the `course` skill.
+- A project's captain-confirmed vision and success criteria belong in `data/visions/<name>.md`, owned by the `reckon` skill (shop's skill, loaded from the user's skill folders).
 - Task-scoped notes belong with the backlog item, and investigation findings belong in the scout report.
 - Knowledge useful to almost every contributor to one project belongs in that project's committed `AGENTS.md`, which only deliberate human edits extend.
 - Knowledge general to every firstmate user belongs in this repo's shared tracked surface, which a user/operator home can only reach through an authorized contribution - otherwise it stays in `data/learnings.md` or a local draft for the captain.
@@ -224,7 +224,7 @@ When a steer answers an open keyed decision or blocker, pass `fm-send`'s `--reso
 Drive a worker's lifecycle through `bin/fm-control.sh <task-id> interrupt|exit|relaunch`, which owns the per-runtime mechanics, verifies each action, and never tears down or discards anything ([`docs/agent-control.md`](docs/agent-control.md)).
 A secondmate's routed reply returns through status or a document pointer, not by firstmate peeking into its chat.
 For the parent-owned correlation, recovery, and escalation contract on marked secondmate requests, see `bin/fm-pending-reply-lib.sh`.
-When the captain adds or changes an ask mid-task, append the captain's words without added speaker labels or direct address to that brief's `## Captain's intent` and relay those words to the worker; Firstmate build constraints stay in `## Firstmate spec` or the steer.
+When the captain adds or changes an ask mid-task, fold it into that brief's `## Captain's intent` as a completed statement under section 11's intent rule and relay that statement to the worker; Firstmate build constraints stay in `## Firstmate spec` or the steer.
 Supervise all live work under section 8.
 
 ### Selected delivery path and merge authority
@@ -391,9 +391,12 @@ Preserve durable structured identifiers, dependencies, and completion artifact l
 ## 11. Crewmate briefs
 
 `bin/fm-brief.sh` and its help own scaffold syntax, generated variants, status protocol, delivery-mode definitions of done, and exact safety mechanics.
-Use its scaffold as the contract, then fill `## Captain's intent` (`{TASK}`) with the captain's own ask and any boundary the captain stated, plus the context needed to read it, including the substance of any report, decision, or PR the ask refers to; never widen the ask there into a general goal or an enumerated coverage list, because the reviewer treats that subsection as acceptance criteria.
+Use its scaffold as the contract, then fill `## Captain's intent` (`{TASK}`) with your completed statement of the captain's ask, never the captain's raw words as the instructions: the captain's messages are often quick and partial, so state what the captain evidently wants and any boundary the captain stated, fill the gaps with your own judgment, and say plainly which assumptions you made and which choices you left open, so the captain can review it.
+Include the context needed to read it, including the substance of any report, decision, or PR the ask refers to; the captain's exact words may close the subsection only as a short dated provenance note (for example, the captain said "..." in a session on 2026-12-06), never as the instructions themselves.
+Completing a half-formed ask never widens it: never turn it into a general goal, an enumerated coverage list, a consistency sweep, or extra hardening the captain did not ask for, because the reviewer treats that subsection as acceptance criteria; note such additions as follow-up work.
 Fill `## Firstmate spec` (`{FIRSTMATE_SPEC}`) with only the build instructions that ask requires, naming what stays out of scope when the ask is narrow; a generalization, consistency sweep, or extra hardening the captain did not ask for is follow-up work to note, not scope to add.
-`bin/fm-dod-lib.sh` owns intent authoring without added speaker labels or direct address, its provenance markers, what a no-mistakes worker may pass as `--intent`, and the string's self-sufficiency rule.
+Exact captain words stay verbatim only where they are evidence of an approval or decision - a merge word, a recorded decision answer, an away-mode record, or a ledger act - under those records' own owners.
+`bin/fm-dod-lib.sh` owns the intent subsection's form without added speaker labels or direct address, its provenance markers, what a no-mistakes worker may pass as `--intent`, and the string's self-sufficiency rule.
 Keep additions task-specific rather than repeating lifecycle instructions, and alter generated sections only when the task genuinely differs from the standard shape.
 
 Every ship brief must retain the worktree-isolation assertion and stop if launched in the primary checkout.
