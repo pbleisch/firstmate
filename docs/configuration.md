@@ -845,6 +845,15 @@ Removing a line withdraws the grant, including from pull requests already armed 
 The script's header owns the line format, the dependency file list, and every outcome.
 The file takes effect at the next check sweep, applies only in a main home, and is not inherited by secondmate homes.
 
+## Landing gates (data/charters/<project>.gate/)
+
+A project's landing gate is the private directory `data/charters/<project>.gate/`, and `bin/fm-landing-gate.py --help` owns its rules, evidence definitions, records, and commands; only its `adopt` command changes a gate.
+Each kind of evidence has a mode in its definition file: an enforced kind, the default, counts toward the gate's answer, while an audit kind runs and records its result and what it would have answered without ever changing or delaying the answer.
+Audit mode lets a new kind of evidence, such as the AI security assessment, run on real changes so its accuracy is known before it can block anything; moving a kind between modes is a gate change that needs the captain's words at adopt.
+The older `[digest]` table in `rules.toml` still works as a deprecated spelling of audit mode for one kind of work.
+While any gate exists, the watcher's check sweep runs `bin/fm-landing-gate.py audit-sweep`, which wakes firstmate with one `check: gate-audit:` line per project whose audit results have waited, or piled up, long enough to review, and the `gate-audit-review` skill owns that review.
+`FM_GATE_AUDIT_AFTER_HOURS` and `FM_GATE_AUDIT_OVER` in the watcher's environment set those limits, as listed under [Environment variables](#environment-variables).
+
 ## No-mistakes pipeline spend (config/pipeline-spend)
 
 The optional local, gitignored `config/pipeline-spend` presence flag opts this home into recording per-task no-mistakes pipeline spend in `data/pipeline-spend.jsonl` during teardown.
@@ -3422,6 +3431,8 @@ FM_TASK_INBOX_GRACE_SECS=90   # seconds an unhandled steering-inbox message may 
 FM_TASK_INBOX_RING_MAX=3      # watcher delivery attempts without an acknowledgement before the task surfaces as a stale wake for recovery
 FM_TASK_INBOX_BUSY_MAX=2      # consecutive busy-deferred due polls before a stuck-busy stale wake; 1..999999999, at most 9 decimal digits, otherwise 2; policy: bin/fm-task-inbox-lib.sh
 FM_CHECK_TIMEOUT=30     # seconds allowed per slow check script; a cut check wakes with its output so far plus `timed out after <seconds>s`
+FM_GATE_AUDIT_AFTER_HOURS=4  # a landing gate's audit result waits this long before its project's review is due (bin/fm-landing-gate.py audit-sweep)
+FM_GATE_AUDIT_OVER=5         # more than this many audit results waiting makes a project's review due at once
 FM_MAIL_CHECK_BUDGET=15   # seconds allowed for one standing mail poll; valid 5..25, cut to fit FM_CHECK_TIMEOUT
 FM_MAIL_POLL_MAX_WAKES=20   # per-poll wake cap for a mail poll; valid 1..200, keeps a flood from flooding firstmate
 FM_MAIL_TIMEOUT=20   # mail-plane IMAP/SMTP socket timeout in seconds; invalid or non-positive values become 20
