@@ -1753,7 +1753,7 @@ families_for_changed_path() {
       printf '%s\n' "__script__:fm-backend-t3code.test.sh"
       ;;
     bin/fm-pr-*|bin/fm-merge-local.sh|bin/fm-merge-guard-lib.sh|bin/fm-review-diff.sh|\
-    bin/fm-landing-gate.py|bin/fm_gate_decide.py|bin/gate-checks/*|\
+    bin/fm-landing-gate.py|bin/fm_gate_decide.py|bin/fm_gate_assess.py|bin/gate-checks/*|\
     bin/fm-x-*|bin/fm-check*|bin/fm-pipeline-spend.sh)
       printf '%s\n' pr-forge
       ;;

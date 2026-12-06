@@ -161,6 +161,206 @@ test_decision_records_may_be_edited_but_not_changed() {
   pass "an edit to a decision record fails only when the decision itself changes"
 }
 
+# A gate that needs a review and the security assessment, a repository with one change,
+# and stand-ins for the forge and for ant: ant answers from the files in <home>/ant.
+make_assessed() {  # <name> <work> <report> -> home; the change is in <home>/repo at change
+  local home="$TMP_ROOT/$1" new="$TMP_ROOT/$1/new" version
+  mkdir -p "$home/data/charters" "$new/evidence" "$new/calibration" "$home/bin" "$home/ant"
+  printf 'repository = "https://forge.example/o/r"\n[work]\ncode = [%s]\n[digest]\ncode = [%s]\n' "$2" "$3" > "$new/rules.toml"
+  printf 'producer = "measurement"\nsource = "recorded"\n' > "$new/evidence/review.toml"
+  printf 'producer = "assessment"\nsource = "assessment"\n[ask]\nquestion = "Land it over the assessment?"\nchanges = "A model found a hole"\ndefault = "back"\n' \
+    > "$new/evidence/security.toml"
+  version=$(python3 "$ROOT/bin/fm_gate_assess.py" version)
+  jq -n --arg v "$version" '[{version: $v, at: "t", cases: [{case: "S1", expected: "fail", got: "fail", proof: "p"}]}]' \
+    > "$new/calibration/security.json"
+  cat > "$home/bin/tea" <<'SH'
+#!/bin/sh
+for a; do last=$a; done
+case $last in
+  */pulls/7) printf '{"title": "Add a command", "user": {"login": "worker"}, "head": {"ref": "fm/add"}}\n' ;;
+  *) printf '{"workflow_runs": []}\n' ;;
+esac
+SH
+  cat > "$home/bin/ant" <<'SH'
+#!/bin/sh
+dir=$(dirname "$0")/../ant
+case "$1 $2" in
+  "messages:batches create") cat > "$dir/request.json"; echo submitted >> "$dir/calls"; printf '{"id": "msgbatch_test"}\n' ;;
+  "messages:batches retrieve") [ -e "$dir/running" ] && printf '{"processing_status": "in_progress"}\n' \
+    || printf '{"processing_status": "ended"}\n' ;;
+  "messages:batches results") cat "$dir/results.jsonl" ;;
+  *) exit 2 ;;
+esac
+SH
+  chmod +x "$home/bin/tea" "$home/bin/ant"
+  fm_git_init_commit "$home/repo"
+  git -C "$home/repo" branch -M main
+  printf 'fn main() {}\n' > "$home/repo/main.rs"
+  commit "$home/repo" base
+  git -C "$home/repo" checkout -qb change
+  printf 'fn main() { serve(); }\n' > "$home/repo/main.rs"
+  commit "$home/repo" change
+  gate "$home" adopt demo "$new" --words "turn it on" > /dev/null || fail "$1: adopt failed"
+  printf '%s\n' "$home"
+}
+
+# What each model said: <home> <opus answer> <sonnet answer>, each JSON or "errored".
+models_say() {
+  local home=$1 i=0 said
+  : > "$home/ant/results.jsonl"
+  for said in "$2" "$3"; do
+    if [ "$said" = errored ]; then
+      jq -cn --arg id "security-$i" '{custom_id: $id, result: {type: "errored"}}' >> "$home/ant/results.jsonl"
+    else
+      jq -cn --arg id "security-$i" --arg t "$said" '{custom_id: $id, result: {type: "succeeded", message: {stop_reason: "end_turn",
+        usage: {input_tokens: 80000, output_tokens: 600}, content: [{type: "text", text: $t}]}}}' >> "$home/ant/results.jsonl"
+    fi
+    i=$((i + 1))
+  done
+}
+
+finding() {  # <severity> <confidence> <title>
+  printf '{"severity": "%s", "confidence": "%s", "title": "%s", "location": "main.rs:1", "attacker": "any user", "exploit": "reads every file", "fix": "check read"}' "$1" "$2" "$3"
+}
+PASSES='{"verdict": "pass", "summary": "no problem", "findings": []}'
+
+gate_pr() {  # <home> -> the gate's output; its exit code in GATE_RC
+  local home=$1 head base
+  head=$(git -C "$home/repo" rev-parse change)
+  base=$(git -C "$home/repo" rev-parse main)
+  GATE_RC=0
+  PATH="$home/bin:$PATH" gate "$home" pr https://forge.example/o/r/pulls/7 --login x --head "$head" --base "$base" \
+    --repo "$home/repo" 2>&1 || GATE_RC=$?
+}
+
+reviewed() {  # <home>
+  gate "$home" record demo review --head "$(git -C "$1/repo" rev-parse change)" --result pass --by reviewer --proof p > /dev/null \
+    || fail "the review could not be recorded"
+}
+
+test_an_assessment_block_sends_the_change_back() {
+  local home out
+  home=$(make_assessed block '"review", "security"' '')
+  reviewed "$home"
+  out=$(gate_pr "$home"; echo "rc=$GATE_RC")
+  assert_contains "$out" "rc=11" "block: the first run at a head did not wait for the assessment"
+  assert_contains "$out" "the assessment was submitted (Batch msgbatch_test)" "block: the submission was not named: $out"
+  : > "$home/ant/running"
+  gate_pr "$home" > /dev/null
+  rm "$home/ant/running"
+  jq -e '[.requests[].params | .model] == ["claude-opus-5-5", "claude-sonnet-5-5"]
+    and all(.requests[].params; .output_config.effort == "high" and .output_config.format.type == "json_schema")' \
+    "$home/ant/request.json" > /dev/null || fail "block: the Batch did not ask both models at effort high"
+  jq -r '.requests[0].params.messages[0].content' "$home/ant/request.json" | grep -F '+fn main() { serve(); }' > /dev/null \
+    || fail "block: the model was not shown the change"
+  assert_equals 1 "$(wc -l < "$home/ant/calls" | tr -d ' ')" "block: a running assessment was submitted twice"
+  models_say "$home" "$PASSES" "{\"verdict\": \"block\", \"summary\": \"hole\", \"findings\": [$(finding high medium 'reads skip protections')]}"
+  out=$(gate_pr "$home"; echo "rc=$GATE_RC")
+  assert_contains "$out" "rc=10" "block: one model blocking did not send the change back"
+  assert_contains "$out" "gate-why: security: high: reads skip protections at main.rs:1 - reads every file [claude-sonnet-5-5]" \
+    "block: the finding was not given to the worker: $out"
+  jq -e 'select(.producer == "assessment") | .result == "fail" and (.version | startswith("security-p1-"))
+    and (.models | length) == 2 and .models[1].findings[0].title == "reads skip protections" and .cost_usd > 0' \
+    "$home/data/charters/demo.gate/results.jsonl" > /dev/null || fail "block: the assessment was not recorded as a gate fact"
+  printf 'fn main() { serve(); log(); }\n' > "$home/repo/main.rs"
+  commit "$home/repo" again
+  gate_pr "$home" > /dev/null
+  expect_code 11 "$GATE_RC" "block: the result counted for a head it did not assess"
+  assert_equals 2 "$(wc -l < "$home/ant/calls" | tr -d ' ')" "block: a new head was not assessed again"
+  pass "an assessment block sends the change back, and counts only for the head it assessed"
+}
+
+test_an_assessment_pass_does_not_block() {
+  local home out
+  home=$(make_assessed pass '"review", "security"' '')
+  gate_pr "$home" > /dev/null
+  models_say "$home" "$PASSES" "$PASSES"
+  gate_pr "$home" > /dev/null
+  expect_code 11 "$GATE_RC" "pass: a change without its review landed on the assessment"
+  reviewed "$home"
+  out=$(gate_pr "$home"; echo "rc=$GATE_RC")
+  assert_contains "$out" "rc=0" "pass: a passing assessment held up a reviewed change: $out"
+  assert_contains "$out" "gate-note: security: assessed by claude-opus-5-5 and claude-sonnet-5-5 for 0.25 USD (Batch msgbatch_test)" \
+    "pass: the cost was not shown: $out"
+  out=$(gate "$home" spend demo)
+  assert_contains "$out" "spend: 0.25 USD on 1 assessments of 1 heads" "pass: the spend was not totalled: $out"
+  pass "a passing assessment does not block, and its cost is shown"
+}
+
+test_an_assessment_that_did_not_finish_is_no_result() {
+  local home out
+  home=$(make_assessed unfinished '"review", "security"' '')
+  reviewed "$home"
+  : > "$home/ant/running"
+  gate_pr "$home" > /dev/null
+  out=$(gate_pr "$home"; echo "rc=$GATE_RC")
+  assert_contains "$out" "rc=11" "unfinished: a running assessment did not wait"
+  assert_contains "$out" "the assessment is running (Batch msgbatch_test" "unfinished: the wait was not explained: $out"
+  rm "$home/ant/running"
+  models_say "$home" "$PASSES" errored
+  out=$(gate_pr "$home"; echo "rc=$GATE_RC")
+  assert_contains "$out" "rc=11" "unfinished: a pass from one model alone landed"
+  assert_contains "$out" "claude-sonnet-5-5: the request errored" "unfinished: the missing answer was not named: $out"
+  pass "an assessment counts only once every model has answered"
+}
+
+test_a_rebuttal_goes_to_the_person() {
+  local home out head question
+  home=$(make_assessed rebut '"review", "security"' '')
+  reviewed "$home"
+  gate_pr "$home" > /dev/null
+  models_say "$home" "{\"verdict\": \"block\", \"summary\": \"hole\", \"findings\": [$(finding critical high 'passwd sets any password')]}" "$PASSES"
+  gate_pr "$home" > /dev/null
+  expect_code 10 "$GATE_RC" "rebut: the block did not send the change back"
+  head=$(git -C "$home/repo" rev-parse change)
+  gate "$home" rebut demo security --head "$head" --by add --words "passwd checks super two lines below" > /dev/null \
+    || fail "rebut: the rebuttal was not recorded"
+  out=$(gate_pr "$home"; echo "rc=$GATE_RC")
+  assert_contains "$out" "rc=20" "rebut: a rebuttal did not turn the block into a question"
+  question=$(sed -n 's/^gate-question: //p' <<< "$out")
+  [ -f "$question" ] || fail "rebut: no question file: $out"
+  assert_contains "$(cat "$question")" "**Land it over the assessment?**" "rebut: the question is wrong"
+  assert_contains "$(cat "$question")" "passwd sets any password" "rebut: the finding is not in the question"
+  assert_contains "$(cat "$question")" "the worker's rebuttal: passwd checks super two lines below" "rebut: the rebuttal is not in the question"
+  assert_contains "$(cat "$question")" "**Checked:** review passed" "rebut: the checked line is wrong: $(cat "$question")"
+  assert_contains "$(cat "$question")" "(A) send it back, *default*" "rebut: the default is not to send it back"
+  assert_equals 5 "$(wc -l < "$question" | tr -d ' ')" "rebut: the question is not five lines"
+  gate "$home" record demo security --producer person --head "$head" --result pass --by person --proof "chat" > /dev/null \
+    || fail "rebut: the person's answer was not recorded"
+  gate_pr "$home" > /dev/null
+  expect_code 0 "$GATE_RC" "rebut: the person's yes did not settle the question"
+  pass "a rebuttal never clears a block: it becomes a question for the person"
+}
+
+test_a_medium_finding_does_not_block() {
+  local home out
+  home=$(make_assessed medium '"review", "security"' '')
+  reviewed "$home"
+  gate_pr "$home" > /dev/null
+  models_say "$home" "{\"verdict\": \"block\", \"summary\": \"said block\", \"findings\": [$(finding medium high 'cache trusts any origin')]}" "$PASSES"
+  out=$(gate_pr "$home"; echo "rc=$GATE_RC")
+  assert_contains "$out" "rc=0" "medium: a medium finding blocked: $out"
+  assert_contains "$out" "gate-note: security: follow-up: medium, high confidence: cache trusts any origin at main.rs:1" \
+    "medium: the finding was not marked for a follow-up: $out"
+  pass "a medium finding never blocks; it becomes a follow-up note"
+}
+
+test_a_reported_assessment_never_blocks() {
+  local home out
+  home=$(make_assessed report '"review"' '"security"')
+  reviewed "$home"
+  out=$(gate_pr "$home"; echo "rc=$GATE_RC")
+  assert_contains "$out" "rc=0" "report: a reported-only assessment held up the change: $out"
+  [ -s "$home/ant/request.json" ] || fail "report: the assessment was not submitted"
+  models_say "$home" "{\"verdict\": \"block\", \"summary\": \"hole\", \"findings\": [$(finding critical high 'setuid kept')]}" "$PASSES"
+  out=$(gate_pr "$home"; echo "rc=$GATE_RC")
+  assert_contains "$out" "rc=0" "report: a reported-only block held up the change: $out"
+  assert_contains "$out" "gate-note: security: reported only, does not block: critical: setuid kept" "report: the finding was not reported: $out"
+  out=$(gate_pr "$home"; echo "rc=$GATE_RC")
+  assert_contains "$out" "rc=0" "report: the recorded block counted on the next run: $out"
+  pass "a reported-only assessment is shown and never blocks"
+}
+
 # A home whose gate reads a writ ledger, with fakes on PATH for the forge, writ and corpus:
 #   tea      answers the pull request with head ref $FAKE_PR_REF, and no CI runs
 #   writ     reads <ledger>/grants, lines "<entry> <state> <word>", and needs the --at commit
@@ -335,4 +535,10 @@ fm_test_run \
   test_a_target_is_relaxed_only_by_the_person \
   test_record_takes_only_recorded_evidence \
   test_schema_changes_need_an_upgrade_test \
-  test_decision_records_may_be_edited_but_not_changed
+  test_decision_records_may_be_edited_but_not_changed \
+  test_an_assessment_block_sends_the_change_back \
+  test_an_assessment_pass_does_not_block \
+  test_an_assessment_that_did_not_finish_is_no_result \
+  test_a_rebuttal_goes_to_the_person \
+  test_a_medium_finding_does_not_block \
+  test_a_reported_assessment_never_blocks

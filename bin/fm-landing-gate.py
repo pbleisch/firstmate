@@ -11,6 +11,8 @@
     fm-landing-gate.py adopt <project> <candidate dir> [--words <the person's words>]
     fm-landing-gate.py undo <pr-url> --head <sha> --base <sha> --repo <git dir>
     fm-landing-gate.py resume <project> --words <the person's words>
+    fm-landing-gate.py rebut <project> <kind> --head <sha> --by <task> --words <the worker's rebuttal>
+    fm-landing-gate.py spend <project> [--since <YYYY-MM-DD>]
     fm-landing-gate.py selftest
 
 bin/fm_gate_decide.py owns the decision and what evidence means. This script finds
@@ -23,20 +25,23 @@ A project's gate is the private directory data/charters/<project>.gate/:
     rules.toml          repository = "https://host/owner/repo", max_attempts = 3
                         [work] code = ["build"]           standard evidence per kind of work
                         [[when]] paths = [], except = [], needs = []    evidence triggered by paths
+                        [digest] code = ["security"]      collected and shown in the notes, never judged
     evidence/<kind>.toml  one file per kind; adding a kind is adding a file
                         about     what it shows
                         producer  who makes it: ci, firstmate, measurement, assessment, person
                         source    how it is read: job (with job = "<CI job>"), main, merge-guard,
-                                  run (with run = ["<script>", args]), or recorded
+                                  run (with run = ["<script>", args]), assessment, or recorded
                         [ask]     question, changes, default = "land" or "back": a failure is then
                                   the person's to settle. producer "person" always asks
     plans/<task>.toml   evidence = [] and [[target]] tables of an approved plan, applied to a pull
                         request whose branch ends in /<task>. bin/fm_gate_decide.py judge_target reads
                         name, bar, better, close, max_attempts, patience, min_gain and guards
     checks/<script>     the project's own run scripts; shared ones are in bin/gate-checks/
+    assessments/        the Batch under way for each head; results.jsonl keeps what it found
     calibration/<kind>.json   an assessment's runs on known mistakes: a list of {version, at,
                         cases: [{case, expected, got, proof}]}. A version counts once its run holds
-                        a known mistake and every case has an outcome
+                        a known mistake and every case has an outcome. "adopt" copies one in when
+                        the gate has none for that kind
     results.jsonl, answers in it too: what "record" wrote. decisions.jsonl: every decision with its
                         facts. cases.json, known-bad.json: saved cases that "adopt" replays
     landings.jsonl      what happened on the target branch after each landing; bin/fm-landing-undo.py
@@ -55,6 +60,20 @@ parent). "pr" then judges it as work "undo" with no changed paths, reading "rest
 "undo: <what it restores>" and exits 0 when the pull request is such an undo, else 1;
 bin/fm-pr-merge.sh asks it before setting aside the content guard's stale-tree finding, and
 only that one. While paused.json exists "pr" answers ASK with its question.
+
+A source = "assessment" kind is bin/fm_gate_assess.py's model reading of a pull request at its
+head, with producer "assessment" and the optional fields models, effort, omit (globs shown by name
+only) and collapse (directories listed as a count); that file's header owns the prompt, what the
+models see and the verdict. The first "pr" at a head with no result submits one Batch through the
+`ant` sign-in and answers WAIT; later runs read it, and the finished assessment is written to
+results.jsonl as a fact: version (prompt, models, effort), result, each model's verdict and
+findings, cost and the Batch. A failed try is written as no result and tried once more. Like all
+evidence it counts only for that head, so a new head is assessed again. A block is REWORK, and a
+pass is never evidence of safety: it counts only for a calibrated version and is left out of the
+question's "Checked" line. "rebut" records a worker's dispute of a block on that head; it never
+clears the block, it only turns it into a question for the person, with the finding and the
+rebuttal, when the kind has an [ask] table. Findings that do not block (medium and above) and the
+cost are "gate-note:" lines, the findings marked "follow-up". "spend" totals the cost.
 
 A run script gets GATE_REPO, GATE_BASE, GATE_HEAD, GATE_BRANCH (the pull request's head
 branch, empty when the forge could not be read) and GATE_PATHS (the changed paths that
@@ -221,18 +240,73 @@ def merge_guard(path, head):
     return (PASS if fields["verdict"] == "pass" else FAIL), "; ".join(v for k, v in lines if k == "hit"), path
 
 
+def assessment(gate, name, kind, facts, repo, base, head):
+    """A model assessment of this head -> a new evidence row, or None when results.jsonl already holds it."""
+    import fm_gate_assess as fa
+    models, effort = kind.get("models") or fa.MODELS, kind.get("effort") or fa.EFFORT
+    version = fa.version(models, effort)
+    log = gate / "results.jsonl"
+    done = [r for r in jsonl(log) if r["on"] == head and r["kind"] == name and r.get("version") == version
+            and r.get("producer") == "assessment"]
+    if any(r["result"] in (PASS, FAIL) for r in done) or len(done) >= 2:
+        return None
+    row = {"kind": name, "on": head, "producer": "assessment", "by": "firstmate", "version": version}
+    pending = gate / "assessments" / f"{head}-{name}.json"
+    if not pending.exists():
+        pending.parent.mkdir(exist_ok=True)
+        message = fa.context(repo, base, head, facts.get("title", ""), kind.get("omit", []), kind.get("collapse", []))
+        try:
+            fd = os.open(pending, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError:                            # another run is submitting it right now
+            return dict(row, result=UNKNOWN, detail="the assessment is being submitted", proof="")
+        try:
+            batch = fa.submit(fa.requests(message, models, effort, tag=name))
+        except Exception:
+            os.close(fd)
+            pending.unlink()
+            raise
+        with os.fdopen(fd, "w") as f:
+            json.dump({"batch": batch, "models": models, "at": now()}, f)
+        return dict(row, result=UNKNOWN, detail=f"the assessment was submitted (Batch {batch})", proof=batch)
+    job = json.loads(pending.read_text())
+    got = fa.fetch(job["batch"])
+    if got is None:
+        return dict(row, result=UNKNOWN, detail=f"the assessment is running (Batch {job['batch']}, since {job['at']})", proof=job["batch"])
+    answers = [fa.answer(m, got.get(f"{name}-{i}")) for i, m in enumerate(job["models"])]
+    result, detail = fa.combine(answers)
+    row.update(result=result, detail=detail, proof=f"Batch {job['batch']}", at=now(), models=answers,
+               cost_usd=round(sum(a.get("cost_usd", 0) for a in answers), 4), followups=fa.followups(answers))
+    append(log, row)
+    pending.unlink()
+    return row
+
+
 def collect(gate, config, facts, on, readers, env):
-    """Add to facts the evidence each needed kind's definition says how to read."""
+    """Add to facts the evidence each needed kind's definition says how to read, and put the
+    kinds that are only reported in facts["reported"], where no decision reads them."""
     recorded = [r for r in jsonl(gate / "results.jsonl") if r["on"] == on]
     rows = {}                                              # the newest record per kind, maker and version counts
     for r in recorded:
         rows[r["kind"], r["producer"], r.get("version")] = dict(r, content=facts["content"])
-    facts["evidence"] = list(rows.values())
+    need = needed(facts, config)
+    report = [k for k in config["rules"].get("digest", {}).get(facts.get("work"), []) if k not in need]
+    facts["evidence"] = [e for e in rows.values() if e["kind"] not in report]
+    facts["reported"] = [e for e in rows.values() if e["kind"] in report]
     facts["calibrated"] = {}
-    for name, touched in needed(facts, config).items():
+    for name, touched in [*need.items(), *((k, []) for k in report)]:
         kind = config["kinds"].get(name, {})
         source = kind.get("source")
         if source in (None, "recorded"):
+            continue
+        into = facts["reported"] if name in report else facts["evidence"]
+        if source == "assessment" and "assessment" in readers:
+            try:
+                row = readers["assessment"](name, kind)
+            except Exception as e:                         # an assessment that could not run is no result
+                row = {"kind": name, "result": UNKNOWN, "detail": f"the assessment could not run ({type(e).__name__}: {str(e)[:120]})",
+                       "producer": "assessment", "by": "firstmate", "proof": ""}
+            if row:
+                into.append(dict(row, content=facts["content"]))
             continue
         try:
             if source == "run":
@@ -242,7 +316,7 @@ def collect(gate, config, facts, on, readers, env):
         except Exception as e:                             # unreadable evidence is no result, never a pass
             result, detail, proof = UNKNOWN, f"could not be read ({type(e).__name__})", ""
         by = "ci" if source == "job" else "firstmate"
-        facts["evidence"].append({"kind": name, "result": result, "detail": detail, "proof": proof,
+        into.append({"kind": name, "result": result, "detail": detail, "proof": proof,
                                   "content": facts["content"], "producer": kind.get("producer"), "by": by})
     for name, kind in config["kinds"].items():
         path = gate / "calibration" / f"{name}.json"
@@ -273,7 +347,8 @@ def question(config, facts, asks, passed, link):
     a, b = (land, back) if default == "land" else (back, land)
     if any(w["evidence"] == "attempts" for w in asks):
         a, b = "let the worker try a different way", "drop the change"
-    checked = ", ".join(sorted(p["evidence"] for p in passed)) or "nothing yet"
+    checked = ", ".join(sorted(p["evidence"] for p in passed      # a passing assessment shows nothing is safe
+                               if config["kinds"].get(p["evidence"], {}).get("producer") != "assessment")) or "nothing yet"
     return "\n".join([f"**{' '.join(q)}**", f"**What changes:** {facts.get('title', '')}. {' '.join(changes)}",
                       f"**Checked:** {checked} passed on exactly this version.",
                       f"**Choose:** (A) {a}, *default*; (B) {b}.", link]) + "\n"
@@ -295,6 +370,8 @@ def finish(gate, config, facts, link):
     for p in d["passed"]:
         if config["kinds"].get(p["evidence"], {}).get("ask") and p["detail"]:
             print(f"gate-note: {p['evidence']}: {p['detail']}")
+    for line in assessment_notes(facts):
+        print(f"gate-note: {line}")
     asks = d["why"] if answer == ASK else d.get("ask_now", [])
     asks = [w for w in asks if w["state"] == "ask"]
     if asks:
@@ -303,6 +380,21 @@ def finish(gate, config, facts, link):
         path.write_text(question(config, facts, asks, d["passed"], link))
         print(f"gate-question: {path}")
     return EXIT[answer]
+
+
+def assessment_notes(facts):
+    """What the assessments on this content cost and found beyond any block."""
+    out = []
+    for reported, rows in ((False, facts.get("evidence") or []), (True, facts.get("reported") or [])):
+        for e in rows:
+            if e.get("producer") != "assessment" or "models" not in e or e.get("content") != facts.get("content"):
+                continue
+            models = " and ".join(a["model"] for a in e["models"])
+            out.append(f"{e['kind']}: assessed by {models} for {e.get('cost_usd', 0):.2f} USD ({e['proof']})")
+            if reported and e["result"] == FAIL:
+                out.append(f"{e['kind']}: reported only, does not block: {e['detail']}")
+            out += [f"{e['kind']}: follow-up: {f}" for f in e.get("followups", [])]
+    return out
 
 
 def undo_of(gate, repo, base, head):
@@ -398,7 +490,8 @@ def cmd_pr(a):
         result, link = forge.jobs(a.head, "pull_request")[1].get(kind["job"], [UNKNOWN, ""])
         return result, {PASS: "", FAIL: f"CI job {kind['job']} failed"}.get(result, f"CI job {kind['job']} has not passed"), link
 
-    readers = {"job": job, "main": lambda k: main_state(forge, a.base, a.head), "merge-guard": lambda k: merge_guard(a.guard, a.head)}
+    readers = {"job": job, "main": lambda k: main_state(forge, a.base, a.head), "merge-guard": lambda k: merge_guard(a.guard, a.head),
+               "assessment": lambda name, k: assessment(gate, name, k, facts, a.repo, a.base, a.head)}
     undo = undo_of(gate, a.repo, a.base, a.head)
     if undo:
         facts.update(work="undo", paths=[])
@@ -431,6 +524,29 @@ def cmd_attempts(a):
     path.write_text(question(config, facts, [{"evidence": "attempts", "detail": f"still failing after {n} attempts", "paths": []}], [], a.url))
     print(f"gate-question: {path}")
     return EXIT["ASK"]
+
+
+def cmd_rebut(a):
+    gate = project_gate(a.project)
+    kind = load(gate)["kinds"].get(a.kind)
+    if not kind or kind.get("producer") != "assessment":
+        sys.exit(f"error: {a.kind} is not an assessment in {a.project}")
+    if not re.fullmatch(r"[0-9a-f]{40}", a.head):
+        sys.exit("error: --head must be a full commit id")
+    append(gate / "results.jsonl", {"kind": a.kind, "on": a.head, "producer": "worker", "by": a.by, "rebuttal": a.words,
+                                    "proof": a.by, "at": now()})
+    print(f"rebutted: {a.kind} on {a.head[:12]}" + ("; the person is asked" if kind.get("ask") else "; it still goes back"))
+    return 0
+
+
+def cmd_spend(a):
+    rows = [r for r in jsonl(project_gate(a.project) / "results.jsonl")
+            if r.get("producer") == "assessment" and "cost_usd" in r and r.get("at", "") >= (a.since or "")]
+    heads = {r["on"] for r in rows}
+    total = sum(r["cost_usd"] for r in rows)
+    print(f"spend: {total:.2f} USD on {len(rows)} assessments of {len(heads)} heads"
+          + (f", {total / len(heads):.2f} USD a head" if heads else "") + (f" since {a.since}" if a.since else ""))
+    return 0
 
 
 def sha_of(path):
@@ -518,7 +634,8 @@ def as_collected(case, config):
     """The decision on a saved case, from only the evidence these rules would have asked for."""
     config = dict(config, plan=config["plans"].get(next(iter(case.get("authors", [])[1:]), None), {}))
     wanted = set(needed(case, config)) | {t["name"] for t in config["plan"].get("target", [])}
-    return decide(dict(case, evidence=[e for e in case.get("evidence", []) if e["kind"] in wanted]), config)
+    ev = case.get("evidence", []) + case.get("reported", [])     # what was only reported counts once it is wanted
+    return decide(dict(case, evidence=[e for e in ev if e["kind"] in wanted]), config)
 
 
 def replay(old, new, cases, bad):
@@ -585,6 +702,10 @@ def cmd_adopt(a):
         for saved in ("cases.json", "known-bad.json"):         # the saved cases only ever start here
             if (source / saved).exists() and not (gate / saved).exists():
                 shutil.copy2(source / saved, gate / saved)
+        for run in source.glob("calibration/*.json"):          # so does a kind's calibration
+            if not (gate / "calibration" / run.name).exists():
+                (gate / "calibration").mkdir(exist_ok=True)
+                shutil.copy2(run, gate / "calibration" / run.name)
     row = {"at": now(), "digest": load(gate)["digest"], "why": why, "words": a.words or "", "replay": summary}
     append(gate / "adoptions.jsonl", row)
     (gate / "adopted.json").write_text(json.dumps(row, indent=1) + "\n")
@@ -637,13 +758,21 @@ def main():
     c = sub.add_parser("resume")
     c.add_argument("project")
     c.add_argument("--words", required=True)
+    c = sub.add_parser("rebut")
+    c.add_argument("project")
+    c.add_argument("kind")
+    for o in ("--head", "--by", "--words"):
+        c.add_argument(o, required=True)
+    c = sub.add_parser("spend")
+    c.add_argument("project")
+    c.add_argument("--since")
     sub.add_parser("selftest")
     a = p.parse_args()
     if a.cmd == "selftest":
         selftest()
         return 0
     return {"pr": cmd_pr, "attempts": cmd_attempts, "file": cmd_file, "record": cmd_record, "adopt": cmd_adopt,
-            "undo": cmd_undo, "resume": cmd_resume}[a.cmd](a)
+            "undo": cmd_undo, "resume": cmd_resume, "rebut": cmd_rebut, "spend": cmd_spend}[a.cmd](a)
 
 
 if __name__ == "__main__":

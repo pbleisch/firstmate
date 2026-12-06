@@ -17,7 +17,8 @@ trigger, and what its approved plan lists. Each needed kind is then judged:
               somebody other than the author made, with a pointer to proof
     fail      any failing result on this content, whoever reported it
     ask       only the person can settle it: the kind's producer is the person,
-              or it failed and its definition carries an [ask] question
+              or it failed and its definition carries an [ask] question; an
+              assessment's failure only once the worker has rebutted it here
     unknown   anything else: no result, no definition, an unreadable one
 
 LAND needs every one of them to pass. A fail is REWORK. An unknown is REWORK with
@@ -26,7 +27,8 @@ wait=true, meaning the evidence has to be produced, not the change fixed.
 Properties (selftest):
   1. Missing, unreadable, stale or self-made evidence never gives LAND.
   2. Adding an assessment's result never turns REWORK or ASK into LAND, and a
-     required assessment that never ran, or was never calibrated, blocks.
+     required assessment that never ran, or was never calibrated, blocks. Its
+     failure is REWORK; a rebuttal makes it a question, never a pass.
   3. The person's answer settles questions only. It never sets aside a failure.
   4. An undo needs both the exact earlier content and a recorded failure.
 """
@@ -72,6 +74,9 @@ def judge(name, facts, config):
     if not isinstance(kind, dict):
         return (FAIL, failed[0].get("detail", "failed")) if failed else (UNKNOWN, "no definition file for this kind")
     askable = isinstance(kind.get("ask"), dict)
+    rebuttal = next((e["rebuttal"] for e in got if e.get("rebuttal")), "")
+    if askable and kind.get("producer") == "assessment":   # its block goes to the person only when disputed
+        askable = bool(rebuttal)
     if askable:
         answers = [e for e in got if e.get("producer") == "person" and others_made(e, facts)]
         if any(e.get("result") == FAIL for e in answers):
@@ -80,7 +85,8 @@ def judge(name, facts, config):
         if any(e.get("result") == PASS for e in answers) and (failed or kind.get("producer") == "person"):
             return PASS, "answered by the person"
     if failed:
-        return (ASKS if askable else FAIL), failed[0].get("detail") or "failed"
+        detail = failed[0].get("detail") or "failed"
+        return (ASKS, detail + (f"; the worker's rebuttal: {rebuttal}" if rebuttal else "")) if askable else (FAIL, detail)
     for e in got:
         if e.get("result") == PASS and e.get("producer") == kind.get("producer") and others_made(e, facts):
             if kind["producer"] == "assessment" and e.get("version") not in facts.get("calibrated", {}).get(name, []):
@@ -231,6 +237,18 @@ def selftest():
         ran = dict(f, evidence=f["evidence"] + [record("security", PASS, version="1")])
         assert answer(f, must) != LAND and answer(ran, must) != LAND
         assert answer(dict(ran, calibrated={"security": ["1"]}), must) == base
+        # an assessment's block goes back; a rebuttal asks the person and never passes it
+        asked = dict(config, kinds=dict(kinds, security={"producer": "assessment", "ask": ask}), plan={"evidence": ["security"]})
+        blocked = dict(f, attempts=0, calibrated={"security": ["1"]}, evidence=f["evidence"] + [record("security", FAIL, version="1")])
+        assert decide(blocked, asked)["answer"] == REWORK
+        assert all(w["state"] != ASKS for w in decide(blocked, asked)["why"] if w["evidence"] == "security")
+        disputed = dict(blocked, evidence=blocked["evidence"] + [record("security", None, producer="worker", by="author", rebuttal="no")])
+        assert answer(disputed, asked) != LAND
+        assert f["tested"] != "t" or any(w["evidence"] == "security" and w["state"] == ASKS for w in decide(disputed, asked)["why"])
+        settled = dict(disputed, evidence=disputed["evidence"] + [record("security", PASS, producer="person", by="person")])
+        assert answer(settled, asked) == answer(dict(f, attempts=0, calibrated={"security": ["1"]}, evidence=f["evidence"]
+                                                    + [record("security", PASS, version="1")]), asked)
+        assert answer(dict(blocked, evidence=blocked["evidence"] + settled["evidence"][-1:]), asked) != LAND
         # 3: the person's answer settles questions only
         said = [record(k, PASS, producer="person", by="person") for k in kinds]
         if any(w["state"] != ASKS for w in decide(f, config)["why"]):
