@@ -167,6 +167,16 @@ fm_test_launch_git_prefix() {  # <launch>
   printf '%s env-file %s%s' "$helper" "$tail" "$end"
 }
 
+# The inline --settings value, shell-quoted as bin/fm-spawn.sh emits it, that
+# every Claude crewmate and scout launch carries: feedback drafts off,
+# attribution off, and the worker kill guard (docs/kill-guard.md) registered
+# as a PreToolUse hook on Bash.
+fm_test_claude_worker_settings() {
+  local hook="'$ROOT/bin/fm-kill-pretool-check.sh'" json
+  json="{\"feedbackDrafts\":\"off\",\"autoCompactWindow\":200000,\"attribution\":{\"commit\":\"\",\"pr\":\"\",\"sessionUrl\":false},\"hooks\":{\"PreToolUse\":[{\"matcher\":\"Bash\",\"hooks\":[{\"type\":\"command\",\"command\":\"$hook\"}]}]}}"
+  printf "'%s'" "$(printf '%s' "$json" | sed "s/'/'\\\\''/g")"
+}
+
 # The command a pane runs after the launch's Git configuration prefix and its
 # leading export statements, for suites that split it into arguments.
 fm_test_launch_command() {  # <launch>

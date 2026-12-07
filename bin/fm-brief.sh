@@ -694,6 +694,18 @@ SHARED_NO_CD_RULE=${SHARED_NO_CD_RULE%$'\n'}
 # One shared line asks ship and scout workers to run the deck and document check.
 DECK_CHECK_LINE="Before reporting done on any deck or document you made or changed, run \`bash $(shell_quote "$FM_ROOT/bin/fm-deck-check.sh") <file>\` on it and fix every finding it prints."
 
+# One shared string keeps the ship and scout process-kill rule identical.
+# bin/fm-kill-pretool-check.sh enforces the pkill/killall half on Claude
+# workers; docs/kill-guard.md owns the contract.
+IFS= read -r -d '' SHARED_KILL_RULE <<'EOF' || true
+9. Stop only processes you started, by the PID you recorded when you started them (`cmd & PID=$!`, later `kill "$PID"`).
+   Never run `pkill`, `killall`, or a kill by name or pattern: they match processes machine-wide, and on macOS
+   BSD `pkill` stops reading options at the first pattern, so `pkill -f cat -P $$` drops `-P` and kills every
+   process whose command line contains "cat", including the owner's apps and every other worker session.
+   If you lost a PID, leave the process running and say so in your report. Pass this rule to every sub-agent you launch.
+EOF
+SHARED_KILL_RULE=${SHARED_KILL_RULE%$'\n'}
+
 if [ -n "$BASE_BRANCH" ]; then
   SETUP_BASE="You are in a disposable git worktree of $REPO, at a detached HEAD on a clean copy of its base branch.
 Base branch: $BASE_BRANCH"
@@ -742,6 +754,7 @@ $CREWMATE_PAUSE_INSTRUCTIONS
    Firstmate's reply normally writes that closing line at answer time; when a blocker or wait clears WITHOUT a firstmate reply, append \`resolved [at=<epoch>]: {how it cleared}\` yourself (same \`[key=<slug>]\` if you opened it with one) as you resume.
 $SHARED_INFRA_RULE
 $SHARED_NO_CD_RULE
+$SHARED_KILL_RULE
 
 $WAIT_BLOCK$INBOX_SECTION
 
@@ -829,6 +842,7 @@ $ASK_USER_BLOCK
    Firstmate's reply normally writes that closing line at answer time; when a blocker or wait clears WITHOUT a firstmate reply, append \`resolved [at=<epoch>]: {how it cleared}\` yourself (same \`[key=<slug>]\` if you opened it with one) as you resume.
 $SHARED_INFRA_RULE
 $SHARED_NO_CD_RULE
+$SHARED_KILL_RULE
 
 $WAIT_BLOCK$INBOX_SECTION
 

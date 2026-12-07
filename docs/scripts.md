@@ -63,6 +63,8 @@ The shared no-mistakes gate lifecycle boundary is summarized in [architecture.md
 | `fm-arm-command-policy.mjs` | Semantic owner of the watcher-arm PreToolUse policy (docs/arm-pretool-check.md)   |
 | `fm-history-command-policy.mjs` | Semantic owner of the history-surgery PreToolUse policy, carried by `fm-cd-pretool-check.sh` (docs/history-guard.md) |
 | `fm-subagent-pretool-check.sh` | Primary-home delegation-shape PreToolUse guard (docs/subagent-guard.md) |
+| `fm-kill-pretool-check.sh` | Worker-launch PreToolUse transport refusing broad `pkill`/`killall` (docs/kill-guard.md) |
+| `fm-kill-command-policy.mjs` | Semantic owner of the worker kill-guard policy (docs/kill-guard.md) |
 | `fm-supervision-instructions.sh` | Render the session-start primary-harness supervision block or the one-line repair instruction |
 | `fm-home-seed.sh`        | Transactionally provision a local secondmate home and maintain `data/secondmates.md` |
 | `fm-remote-home-seed.sh` | Register and provision a whole secondmate home on an SSH-reachable host              |

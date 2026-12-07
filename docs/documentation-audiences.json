@@ -454,6 +454,10 @@
       "audience": "maintainer-architecture"
     },
     {
+      "path": "docs/kill-guard.md",
+      "audience": "maintainer-architecture"
+    },
+    {
       "path": "docs/orca-backend.md",
       "audience": "operator-current"
     },
