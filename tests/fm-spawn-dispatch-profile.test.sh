@@ -1837,7 +1837,7 @@ test_claude_forwards_firstmate_config_dir_when_set() {
   status=$?
   expect_code 0 "$status" "claude spawn with CLAUDE_CONFIG_DIR set should succeed"
   launch=$(cat "$LAUNCH_LOG")
-  assert_contains "$launch" "CLAUDE_CONFIG_DIR='$CASE_DIR/claude-work' env -u CURSOR_AGENT -u CURSOR_INVOKED_AS -u GEMINI_CLI CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false CLAUDE_CODE_SEND_FEEDBACK=0 claude --dangerously-skip-permissions $(claude_worker_add_dirs "$HOME_DIR" "$id")--settings '{\"feedbackDrafts\":\"off\",\"autoCompactWindow\":200000,\"attribution\":{\"commit\":\"\",\"pr\":\"\",\"sessionUrl\":false}}'" \
+  assert_contains "$launch" "CLAUDE_CONFIG_DIR='$CASE_DIR/claude-work' env -u CURSOR_AGENT -u CURSOR_INVOKED_AS -u GEMINI_CLI CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false CLAUDE_CODE_SEND_FEEDBACK=0 claude --dangerously-skip-permissions $(claude_worker_add_dirs "$HOME_DIR" "$id")--settings $(fm_test_claude_worker_settings)" \
     "claude launch did not forward firstmate's CLAUDE_CONFIG_DIR to the crewmate pane"
   pass "claude forwards firstmate's CLAUDE_CONFIG_DIR so the crewmate uses the same credential store"
 }
@@ -2139,6 +2139,55 @@ test_compact_window_leaves_other_harnesses_and_secondmates_unchanged() {
   printf '%s' "$settings" | jq -e 'has("autoCompactWindow") | not' >/dev/null \
     || fail "a claude secondmate's settings must not carry autoCompactWindow: $settings"
   pass "config/claude-compact-window changes claude ship and scout launches only"
+}
+
+# Every Claude crewmate and scout launch registers the worker kill guard
+# (docs/kill-guard.md) as a PreToolUse hook on Bash, and the registered command
+# really refuses the 2026-10-04 incident command. A secondmate is a supervisor
+# and gets no such hook.
+assert_kill_guard_hook() {  # <launch-command> <what>
+  local launch=$1 what=$2 settings hook_cmd status
+  settings=$(claude_settings_json_arg "$launch")
+  hook_cmd=$(printf '%s' "$settings" | jq -r '[.hooks.PreToolUse[]? | select(.matcher == "Bash") | .hooks[].command][0] // empty')
+  [ -n "$hook_cmd" ] || fail "$what launch settings register no Bash PreToolUse hook: $settings"
+  jq -cn '{tool_name:"Bash",tool_input:{command:"pkill -f \"cat\" -P $$"}}' | bash -c "$hook_cmd" >/dev/null 2>&1
+  status=$?
+  [ "$status" -eq 2 ] || fail "$what launch's registered kill guard did not deny the incident command (exit $status)"
+  jq -cn '{tool_name:"Bash",tool_input:{command:"kill \"$PID\""}}' | bash -c "$hook_cmd" >/dev/null 2>&1 \
+    || fail "$what launch's registered kill guard denied a PID-scoped kill"
+}
+
+test_claude_worker_launches_carry_the_kill_guard() {
+  local rec id out status launch sm
+  id=profile-claude-killguard-z24
+  rec=$(make_spawn_case profile-claude-killguard claude "$id")
+  read_case_record "$rec"
+  out=$(run_ship_spawn "$HOME_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$LAUNCH_LOG" "$id" "$PROJ_DIR")
+  status=$?
+  expect_code 0 "$status" "claude crewmate spawn should succeed"$'\n'"$out"
+  assert_kill_guard_hook "$(cat "$LAUNCH_LOG")" "claude crewmate"
+
+  id=profile-claude-killguard-scout-z25
+  rec=$(make_spawn_case profile-claude-killguard-scout claude "$id")
+  read_case_record "$rec"
+  out=$(run_spawn "$HOME_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$LAUNCH_LOG" "$id" "$PROJ_DIR" --scout)
+  status=$?
+  expect_code 0 "$status" "claude scout spawn should succeed"$'\n'"$out"
+  assert_kill_guard_hook "$(cat "$LAUNCH_LOG")" "claude scout"
+
+  id=profile-secondmate-killguard-z26
+  rec=$(make_spawn_case profile-secondmate-killguard claude "$id")
+  read_case_record "$rec"
+  sm="$CASE_DIR/secondmate-home"
+  make_seeded_secondmate_home "$sm" "$id"
+  out=$(FM_TEST_CLAUDE_CONFIG_DIR="$CASE_DIR/claude-work" \
+    run_spawn "$HOME_DIR" "$WT_DIR" "$FAKEBIN_DIR" "$LAUNCH_LOG" "$id" "$sm" --secondmate)
+  status=$?
+  expect_code 0 "$status" "secondmate claude spawn should succeed"$'\n'"$out"
+  launch=$(cat "$LAUNCH_LOG")
+  claude_settings_json_arg "$launch" | jq -e '[.hooks.PreToolUse[]?.hooks[]?.command | select(test("fm-kill-pretool-check"))] | length == 0' >/dev/null \
+    || fail "a claude secondmate launch must not carry the worker kill guard"
+  pass "claude crewmate and scout launches carry a working kill guard; a secondmate does not"
 }
 
 test_claude_secondmate_launch_carries_the_attribution_policy() {
@@ -2531,7 +2580,7 @@ claude_expected_launch() {  # <launch> <home> <id> <permission-flag>
   [ "$(printf '%s' "$doorbell" | "$ROOT/bin/fm-operational-input.sh" doorbell-kind)" = launch-brief ] \
     || doorbell="not a launch-brief doorbell"
   quoted="'$(printf '%s' "$doorbell" | sed "s/'/'\\\\''/g")'"
-  printf '%s' "export COMPACT_ADVISER_DISABLE=1; $(task_inbox_export "$2" "$3")$(fm_test_launch_git_prefix "$1")env -u CURSOR_AGENT -u CURSOR_INVOKED_AS -u GEMINI_CLI CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false CLAUDE_CODE_SEND_FEEDBACK=0 claude $4 $(claude_worker_add_dirs "$2" "$3")--settings '{\"feedbackDrafts\":\"off\",\"autoCompactWindow\":200000,\"attribution\":{\"commit\":\"\",\"pr\":\"\",\"sessionUrl\":false}}' $CLAUDE_CONTROL_CHANNEL_FLAG $quoted"
+  printf '%s' "export COMPACT_ADVISER_DISABLE=1; $(task_inbox_export "$2" "$3")$(fm_test_launch_git_prefix "$1")env -u CURSOR_AGENT -u CURSOR_INVOKED_AS -u GEMINI_CLI CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false CLAUDE_CODE_SEND_FEEDBACK=0 claude $4 $(claude_worker_add_dirs "$2" "$3")--settings $(fm_test_claude_worker_settings) $CLAUDE_CONTROL_CHANNEL_FLAG $quoted"
 }
 
 test_claude_permission_mode_absent_defaults_to_bypass() {
@@ -2880,6 +2929,7 @@ test_claude_secondmate_launch_carries_the_attribution_policy
 test_claude_worker_compact_window_defaults_and_overrides
 test_claude_compact_window_invalid_refuses_before_endpoint_or_metadata
 test_compact_window_leaves_other_harnesses_and_secondmates_unchanged
+test_claude_worker_launches_carry_the_kill_guard
 test_active_dispatch_profile_does_not_block_secondmate_launch
 
 echo "# all fm-spawn-dispatch-profile tests passed"

@@ -7693,7 +7693,11 @@ case "$LAUNCH" in
   if [ "$KIND" = secondmate ]; then
     LAUNCH=${LAUNCH//__CLAUDESETTINGS__/$(shell_quote "$STATE_REAL/$ID.claude-settings.json")}
   else
-    claude_settings="'{\"feedbackDrafts\":\"off\",\"autoCompactWindow\":${CLAUDE_COMPACT_WINDOW}__CLAUDEATTRIBUTION__}'"
+    # A crewmate or scout also carries the worker kill guard
+    # (bin/fm-kill-pretool-check.sh, docs/kill-guard.md) as a per-launch
+    # PreToolUse hook on Bash; a secondmate is a supervisor and does not.
+    kill_hook_cmd=$(shell_quote "$SCRIPT_DIR/fm-kill-pretool-check.sh" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g')
+    claude_settings=$(shell_quote "{\"feedbackDrafts\":\"off\",\"autoCompactWindow\":${CLAUDE_COMPACT_WINDOW}__CLAUDEATTRIBUTION__,\"hooks\":{\"PreToolUse\":[{\"matcher\":\"Bash\",\"hooks\":[{\"type\":\"command\",\"command\":\"$kill_hook_cmd\"}]}]}}")
     LAUNCH=${LAUNCH//__CLAUDESETTINGS__/$claude_settings}
   fi
   ;;

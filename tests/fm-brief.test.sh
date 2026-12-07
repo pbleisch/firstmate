@@ -1716,6 +1716,16 @@ test_crewmate_scaffolds_forbid_pool_administration() {
     || fail "scout brief leading-cd rule is missing or differs from the ship brief"
   assert_grep "every sub-agent you launch" "$brief" "scout brief did not pass the leading-cd rule to sub-agents"
 
+  # Rule 9 (docs/kill-guard.md): kill only recorded PIDs, never by name or
+  # pattern, with the BSD pkill argument-order trap spelled out.
+  ship_kill_rule=$(awk '/^9\. Stop only processes you started/,/^$/' "$home/data/brief-pool-no-mistakes/brief.md")
+  scout_kill_rule=$(awk '/^9\. Stop only processes you started/,/^$/' "$brief")
+  [ -n "$ship_kill_rule" ] || fail "ship brief emitted no process-kill rule"
+  [ "$ship_kill_rule" = "$scout_kill_rule" ] \
+    || fail "scout brief process-kill rule is missing or differs from the ship brief"
+  assert_contains "$ship_kill_rule" 'PID=$!' "process-kill rule does not show how to record a PID"
+  assert_contains "$ship_kill_rule" 'pkill -f cat -P $$' "process-kill rule does not name the BSD pkill trap"
+
   # The daemon half of the rule survived the fold.
   assert_grep "no-mistakes" "$brief" "scout brief lost the shared no-mistakes daemon rule"
   # shellcheck disable=SC2016 # Literal backticks and braces must remain unexpanded.
